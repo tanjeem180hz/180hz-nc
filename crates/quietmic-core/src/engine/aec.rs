@@ -105,7 +105,7 @@ impl EchoCanceller {
     pub const PBFDAF_BLOCK: usize = 480;        // 10 ms block at 48 kHz
     pub const PBFDAF_FFT: usize = 960;          // 2 * PBFDAF_BLOCK
     pub const PBFDAF_BINS: usize = 481;         // PBFDAF_FFT / 2 + 1
-    pub const PBFDAF_PARTITIONS: usize = 10;    // 100 ms adaptive echo tail
+    pub const PBFDAF_PARTITIONS: usize = 10;    // 100 ms adaptive echo tail (10 ms lead + 90 ms causal room tail)
     pub const PBFDAF_LEAD_SAMPLES: usize = 480; // 10 ms causal lead before peak bulk delay
     pub const MAX_DELAY_SAMPLES: usize = 24000;  // 500 ms at 48 kHz
     pub const DELAY_SEARCH_WINDOW: usize = 2400; // 50 ms search window
@@ -995,7 +995,7 @@ impl EchoCanceller {
                 // easing smoothly to 0.20 (-2 dB) once linear PBFDAF alone achieves > 33 dB ERLE.
                 let lin_res_ratio = (err_rms / (echo_rms + 1e-6)).clamp(0.0, 1.0);
                 let t = ((lin_res_ratio - 0.022) / 0.068).clamp(0.0, 1.0);
-                let nlp_cap = 0.20 + 0.66 * t;
+                let nlp_cap = 0.14 + 0.72 * t;
                 (self.echo_energy_tracker / (self.mic_energy_tracker + 1e-6)).clamp(0.0, nlp_cap)
             } else {
                 0.0

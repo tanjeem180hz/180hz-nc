@@ -112,9 +112,8 @@ impl EchoDoctor {
             .and_then(|d| d.name().ok())
             .unwrap_or_else(|| "None detected".to_string());
 
-        let default_playback_lower = default_playback_name.to_lowercase();
-        let default_playback_is_cable = default_playback_lower.contains("cable input")
-            || (default_playback_lower.contains("cable") && default_playback_lower.contains("vb-audio"));
+        let default_playback_is_cable = crate::audio::device::is_virtual_mic_render_name(&default_playback_name)
+            || crate::audio::device::is_virtual_audio_device_name(&default_playback_name);
 
         let (default_comm_name, default_comm_is_cable) = Self::get_default_comm_device();
 
@@ -132,11 +131,11 @@ impl EchoDoctor {
         if default_playback_is_cable {
             detected_loop = LoopPath::DefaultPlaybackIsVirtualCable;
             loop_severity = "CRITICAL".to_string();
-            plain_explanation = "Your Windows Default Playback Device is set to 'CABLE Input'. This sends all your computer's audio (Discord voices, games, YouTube) into your microphone output, so other people hear themselves and everything you hear!".to_string();
+            plain_explanation = "Your Windows Default Playback Device is set to '180Hz Mic Input' ('CABLE Input'). This sends all your computer's audio (Discord voices, games, YouTube) into your microphone output, so other people hear themselves and everything you hear!".to_string();
 
             step_by_step_fix.push("1. Open Windows Sound Settings (right-click speaker icon in taskbar -> Sound settings).".to_string());
-            step_by_step_fix.push("2. Under 'Choose where to play sound', select your REAL Headphones or Speakers (never CABLE Input).".to_string());
-            step_by_step_fix.push("3. In Discord: set Output Device to your real Headphones/Speakers, and Input Device to 'CABLE Output'.".to_string());
+            step_by_step_fix.push("2. Under 'Choose where to play sound', select your REAL Headphones or Speakers (never 180Hz Mic Input / CABLE Input).".to_string());
+            step_by_step_fix.push("3. In Discord: set Output Device to your real Headphones/Speakers, and Input Device to '180Hz Mic'.".to_string());
         } else if listen_to_device_warning {
             detected_loop = LoopPath::ListenToDeviceActive;
             loop_severity = "WARNING".to_string();
@@ -145,7 +144,7 @@ impl EchoDoctor {
             step_by_step_fix.push("1. Press Win + R, type 'mmsys.cpl' and press Enter (opens Sound Control Panel).".to_string());
             step_by_step_fix.push("2. Go to the 'Recording' tab, double-click your Microphone, and open the 'Listen' tab.".to_string());
             step_by_step_fix.push("3. Uncheck 'Listen to this device' and click Apply.".to_string());
-            step_by_step_fix.push("4. Repeat the same check for 'CABLE Output' to ensure it is not listened to.".to_string());
+            step_by_step_fix.push("4. Repeat the same check for '180Hz Mic' ('CABLE Output') to ensure it is not listened to.".to_string());
         } else if endpoint_type == EndpointType::Speakers {
             detected_loop = LoopPath::AcousticSpeakerToMicBleed;
             loop_severity = "WARNING".to_string();
@@ -166,7 +165,7 @@ impl EchoDoctor {
             "Fix 1: Share an Application Window instead of the Entire Screen. Discord window share captures audio ONLY from that game or app, excluding voice chat.".to_string(),
             "Fix 2: In Discord User Settings -> Voice & Video -> Audio Subsystem, ensure 'Standard' is selected.".to_string(),
             "Fix 3: Turn OFF 'Share audio' in Discord if sound from the shared window is not necessary.".to_string(),
-            "Fix 4: In Discord Voice & Video settings, set Input Device to 'CABLE Output' and Output Device to your real Headphones.".to_string(),
+            "Fix 4: In Discord Voice & Video settings, set Input Device to '180Hz Mic' and Output Device to your real Headphones.".to_string(),
             "Fix 5: Keep Echo Cancellation (AEC) enabled in 180hz nc when using speakers so speaker sound is eliminated from your microphone and never echoes in screen shares or recordings.".to_string(),
         ];
 
@@ -194,8 +193,7 @@ impl EchoDoctor {
             for out in outputs {
                 if out.is_default {
                     name = out.name.clone();
-                    let lower = name.to_lowercase();
-                    is_cable = lower.contains("cable input") || (lower.contains("cable") && lower.contains("vb-audio"));
+                    is_cable = crate::audio::device::is_virtual_audio_device_name(&name);
                     break;
                 }
             }

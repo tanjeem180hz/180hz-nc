@@ -4,6 +4,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=launcher.rc");
+    println!("cargo:rerun-if-changed=resources/quietmic-app.exe");
+    println!("cargo:rerun-if-changed=resources/WebView2Loader.dll");
 
     let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| "target".to_string());
     let res_obj = Path::new(&out_dir).join("launcher_res.o");

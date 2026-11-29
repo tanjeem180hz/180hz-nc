@@ -6,7 +6,10 @@ pub mod mock;
 pub mod stream;
 pub mod windows_diag;
 
-pub use device::{AudioDeviceInfo, DeviceManager, VirtualDeviceStatus};
+pub use device::{
+    is_virtual_audio_device_name, is_virtual_mic_capture_name, is_virtual_mic_render_name,
+    AudioDeviceInfo, DeviceManager, VirtualDeviceStatus,
+};
 pub use echo_doctor::{EchoDoctor, EchoDoctorReport, EndpointType, LoopPath};
 pub use live_monitor::{LiveMonitorController, LiveMonitorStatus, LiveMonitorTapProducers};
 pub use mmcss::MmcssHandle;

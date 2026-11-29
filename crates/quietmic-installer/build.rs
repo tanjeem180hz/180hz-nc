@@ -15,6 +15,21 @@ fn main() {
     let resources_dir = Path::new("resources");
     let _ = fs::create_dir_all(resources_dir);
 
+    let is_newer_or_diff = |src: &Path, dst: &Path| -> bool {
+        if !dst.exists() {
+            return true;
+        }
+        let Ok(sm) = fs::metadata(src) else { return false };
+        let Ok(dm) = fs::metadata(dst) else { return true };
+        if sm.len() != dm.len() || sm.len() == 0 {
+            return true;
+        }
+        match (sm.modified(), dm.modified()) {
+            (Ok(st), Ok(dt)) => st > dt,
+            _ => false,
+        }
+    };
+
     let app_target = resources_dir.join("app.exe");
     let release_candidates = [
         Path::new("../../target/release/quietmic-launcher.exe"),
@@ -24,14 +39,7 @@ fn main() {
     let mut copied = false;
     for cand in &release_candidates {
         if cand.exists() {
-            let should_copy = if app_target.exists() {
-                let cand_len = fs::metadata(cand).map(|m| m.len()).unwrap_or(0);
-                let target_len = fs::metadata(&app_target).map(|m| m.len()).unwrap_or(0);
-                cand_len != target_len || cand_len == 0
-            } else {
-                true
-            };
-            if should_copy {
+            if is_newer_or_diff(cand, &app_target) {
                 let _ = fs::copy(cand, &app_target);
             }
             copied = true;
@@ -69,14 +77,7 @@ fn main() {
     let mut wv2_copied = false;
     for cand in &webview2_candidates {
         if cand.exists() {
-            let should_copy = if webview2_target.exists() {
-                let cand_len = fs::metadata(cand).map(|m| m.len()).unwrap_or(0);
-                let target_len = fs::metadata(&webview2_target).map(|m| m.len()).unwrap_or(0);
-                cand_len != target_len || cand_len == 0
-            } else {
-                true
-            };
-            if should_copy {
+            if is_newer_or_diff(cand, &webview2_target) {
                 let _ = fs::copy(cand, &webview2_target);
             }
             wv2_copied = true;

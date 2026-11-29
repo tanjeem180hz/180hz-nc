@@ -373,6 +373,7 @@ impl AudioStreamController {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
+                    let mut last_out_sample = 0.0f32;
                     const PRE_ROLL_SAMPLES: usize = 960;
                     dev.build_output_stream(
                         &out_cfg.into(),
@@ -391,7 +392,16 @@ impl AudioStreamController {
                             }
                             if cable_channels > 1 {
                                 for frame in data.chunks_exact_mut(cable_channels) {
-                                    let sample_f = out_cons.try_pop().unwrap_or(0.0);
+                                    let sample_f = match out_cons.try_pop() {
+                                        Some(s) => {
+                                            last_out_sample = s;
+                                            s
+                                        }
+                                        None => {
+                                            last_out_sample *= 0.90;
+                                            last_out_sample
+                                        }
+                                    };
                                     let sample_i = (sample_f.clamp(-1.0, 1.0) * 32767.0) as i16;
                                     for ch in frame.iter_mut() {
                                         *ch = sample_i;
@@ -399,7 +409,16 @@ impl AudioStreamController {
                                 }
                             } else {
                                 for sample in data.iter_mut() {
-                                    let sample_f = out_cons.try_pop().unwrap_or(0.0);
+                                    let sample_f = match out_cons.try_pop() {
+                                        Some(s) => {
+                                            last_out_sample = s;
+                                            s
+                                        }
+                                        None => {
+                                            last_out_sample *= 0.90;
+                                            last_out_sample
+                                        }
+                                    };
                                     *sample = (sample_f.clamp(-1.0, 1.0) * 32767.0) as i16;
                                 }
                             }
@@ -412,6 +431,7 @@ impl AudioStreamController {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
+                    let mut last_out_sample = 0.0f32;
                     const PRE_ROLL_SAMPLES: usize = 960;
                     dev.build_output_stream(
                         &out_cfg.into(),
@@ -430,14 +450,32 @@ impl AudioStreamController {
                             }
                             if cable_channels > 1 {
                                 for frame in data.chunks_exact_mut(cable_channels) {
-                                    let sample = out_cons.try_pop().unwrap_or(0.0);
+                                    let sample = match out_cons.try_pop() {
+                                        Some(s) => {
+                                            last_out_sample = s;
+                                            s
+                                        }
+                                        None => {
+                                            last_out_sample *= 0.90;
+                                            last_out_sample
+                                        }
+                                    };
                                     for ch in frame.iter_mut() {
                                         *ch = sample;
                                     }
                                 }
                             } else {
                                 for sample in data.iter_mut() {
-                                    *sample = out_cons.try_pop().unwrap_or(0.0);
+                                    *sample = match out_cons.try_pop() {
+                                        Some(s) => {
+                                            last_out_sample = s;
+                                            s
+                                        }
+                                        None => {
+                                            last_out_sample *= 0.90;
+                                            last_out_sample
+                                        }
+                                    };
                                 }
                             }
                         },
@@ -462,7 +500,7 @@ impl AudioStreamController {
                 Ok(dev) => {
                     let name = dev.name().unwrap_or_else(|_| "Default Output".to_string());
                     let lower = name.to_lowercase();
-                    if lower.contains("cable input") || (lower.contains("cable") && lower.contains("vb-audio")) || lower.contains("quietmic") {
+                    if crate::audio::device::is_virtual_audio_device_name(&name) || lower.contains("quietmic") {
                         tracing::warn!("Default output device is virtual cable ('{}'). AEC loopback must not capture virtual cable!", name);
                         metrics.loop_warning_active.store(true, Ordering::Relaxed);
                         // Search for a real physical device (e.g. Speakers, Headphones)

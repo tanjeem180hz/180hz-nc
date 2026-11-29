@@ -1,6 +1,7 @@
 use crate::dsp::{
     AudioResampler, AutoSensitivityAdapter, ComfortNoiseGenerator, DriftCompensator, GainSmoother,
     HighPassFilter, ResidualSuppressor, SilenceDetector, SoftLimiter, TransientSuppressor,
+    VoiceEnhancer,
 };
 use crate::engine::aec::EchoCanceller;
 use crate::engine::diagnostics::DiagnosticTapProducers;
@@ -55,6 +56,7 @@ pub struct AudioPipeline {
     auto_sensitivity: AutoSensitivityAdapter,
     transient: TransientSuppressor,
     residual: ResidualSuppressor,
+    voice_enhancer: VoiceEnhancer,
     smoother: GainSmoother,
     limiter: SoftLimiter,
     comfort_noise: ComfortNoiseGenerator,
@@ -109,6 +111,7 @@ impl AudioPipeline {
             auto_sensitivity: AutoSensitivityAdapter::default_preset(),
             transient: TransientSuppressor::new(TransientSuppressor::LOOKAHEAD_5MS),
             residual: ResidualSuppressor::default_preset(),
+            voice_enhancer: VoiceEnhancer::default_48k(),
             smoother: GainSmoother::default_48k(),
             limiter: SoftLimiter::default_preset(),
             comfort_noise: ComfortNoiseGenerator::default_preset(),
@@ -591,9 +594,9 @@ impl AudioPipeline {
         };
 
         if !is_active && (self.strength >= 0.85 || (aec_far_end_only && self.strength >= 0.70)) {
-            // Smooth ~7.5 ms fade-to-zero eliminates all residual background noise & speaker echo in pauses
+            // Smooth fade-to-zero eliminates all residual background noise & speaker echo in pauses
             for s in self.wet_buffer.iter_mut() {
-                self.post_gate_gain *= 0.975;
+                self.post_gate_gain *= 0.970;
                 if self.post_gate_gain < 1e-4 {
                     self.post_gate_gain = 0.0;
                 }
@@ -604,6 +607,9 @@ impl AudioPipeline {
             self.post_gate_gain = 1.0;
             self.residual.process_frame(&mut self.wet_buffer);
         }
+
+        // Step 5c: Studio Broadcast Voice Enhancement (applied post-denoise so noise/echo are never boosted)
+        self.voice_enhancer.process_slice(&mut self.wet_buffer, self.strength);
 
         // Stage 4: After Denoise
         if let Some(ref mut diag) = self.diagnostic_tap {

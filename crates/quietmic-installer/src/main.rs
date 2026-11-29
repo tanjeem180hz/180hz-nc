@@ -4,7 +4,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
@@ -12,8 +12,10 @@ use windows::Win32::System::Com::{
     IPersistFile,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_ALL_ACCESS, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
@@ -110,6 +112,378 @@ fn install_trusted_certificate() {
 
         let _ = fs::remove_file(cert_path);
     }
+}
+
+const VIRTUAL_MIC_CAPTURE_NAME: &str = "180Hz Mic";
+const VIRTUAL_MIC_RENDER_NAME: &str = "180Hz Mic Input";
+const VIRTUAL_MIC_INTERFACE_NAME: &str = "180Hz NC";
+
+/// Builds the 48-byte Windows MMDevice `PROPVARIANT` (`VT_BLOB` + 40-byte `WAVEFORMATEXTENSIBLE`)
+/// at 48,000 Hz stereo for lossless virtual cable routing without OS resampling.
+fn build_mmdevice_waveformat_48k(bits_per_sample: u16, is_float: bool) -> [u8; 48] {
+    let mut blob = [0u8; 48];
+    // PROPVARIANT VT_BLOB header (matches MMDevices Properties storage layout)
+    blob[0..8].copy_from_slice(&[65, 0, 0, 0, 1, 0, 0, 0]);
+
+    let channels: u16 = 2;
+    let sample_rate: u32 = 48_000;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let avg_bytes_per_sec: u32 = sample_rate * block_align as u32;
+
+    blob[8..10].copy_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+    blob[10..12].copy_from_slice(&channels.to_le_bytes());
+    blob[12..16].copy_from_slice(&sample_rate.to_le_bytes());
+    blob[16..20].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+    blob[20..22].copy_from_slice(&block_align.to_le_bytes());
+    blob[22..24].copy_from_slice(&bits_per_sample.to_le_bytes());
+    blob[24..26].copy_from_slice(&22u16.to_le_bytes()); // cbSize
+    blob[26..28].copy_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
+    blob[28..32].copy_from_slice(&3u32.to_le_bytes()); // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (0x00000003-...) or KSDATAFORMAT_SUBTYPE_PCM (0x00000001-...)
+    let subtype_tag: u32 = if is_float { 3 } else { 1 };
+    blob[32..36].copy_from_slice(&subtype_tag.to_le_bytes());
+    blob[36..48].copy_from_slice(&[0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+    blob
+}
+
+fn is_vbcable_endpoint_props(driver_id: Option<&str>, desc: Option<&str>, iface: Option<&str>) -> bool {
+    if let Some(d) = driver_id {
+        if d.eq_ignore_ascii_case("VBAudioVACWDM") {
+            return true;
+        }
+    }
+    let desc_l = desc.unwrap_or("").to_lowercase();
+    let iface_l = iface.unwrap_or("").to_lowercase();
+    desc_l.contains("cable output")
+        || desc_l.contains("cable input")
+        || desc_l.contains("180hz mic")
+        || iface_l.contains("vb-audio")
+        || iface_l.contains("180hz nc")
+}
+
+unsafe fn reg_read_string(hkey: HKEY, name: &str) -> Option<String> {
+    let h_name = HSTRING::from(name);
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut size: u32 = 0;
+    if RegQueryValueExW(hkey, &h_name, None, Some(&mut val_type), None, Some(&mut size)).is_err()
+        || size < 2
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if RegQueryValueExW(
+        hkey,
+        &h_name,
+        None,
+        Some(&mut val_type),
+        Some(buf.as_mut_ptr()),
+        Some(&mut size),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let wide: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .take_while(|&w| w != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+unsafe fn reg_read_dword(hkey: HKEY, name: &str) -> Option<u32> {
+    let h_name = HSTRING::from(name);
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 4];
+    let mut size: u32 = 4;
+    if RegQueryValueExW(
+        hkey,
+        &h_name,
+        None,
+        Some(&mut val_type),
+        Some(buf.as_mut_ptr()),
+        Some(&mut size),
+    )
+    .is_ok()
+        && size == 4
+        && val_type == REG_DWORD
+    {
+        Some(u32::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+unsafe fn reg_read_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
+    let h_name = HSTRING::from(name);
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut size: u32 = 0;
+    if RegQueryValueExW(hkey, &h_name, None, Some(&mut val_type), None, Some(&mut size)).is_err()
+        || size == 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if RegQueryValueExW(
+        hkey,
+        &h_name,
+        None,
+        Some(&mut val_type),
+        Some(buf.as_mut_ptr()),
+        Some(&mut size),
+    )
+    .is_ok()
+    {
+        buf.truncate(size as usize);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+unsafe fn reg_set_string_if_changed(hkey: HKEY, name: &str, val: &str) -> bool {
+    if reg_read_string(hkey, name).as_deref() == Some(val) {
+        return false;
+    }
+    let h_name = HSTRING::from(name);
+    let h_val = HSTRING::from(val);
+    let bytes: &[u8] =
+        std::slice::from_raw_parts(h_val.as_ptr() as *const u8, (h_val.len() + 1) * 2);
+    RegSetValueExW(hkey, &h_name, 0, REG_SZ, Some(bytes)).is_ok()
+}
+
+unsafe fn reg_set_dword_if_changed(hkey: HKEY, name: &str, val: u32) -> bool {
+    if reg_read_dword(hkey, name) == Some(val) {
+        return false;
+    }
+    let h_name = HSTRING::from(name);
+    let bytes = val.to_ne_bytes();
+    RegSetValueExW(hkey, &h_name, 0, REG_DWORD, Some(&bytes)).is_ok()
+}
+
+unsafe fn reg_set_binary_if_changed(hkey: HKEY, name: &str, val: &[u8]) -> bool {
+    if reg_read_binary(hkey, name).as_deref() == Some(val) {
+        return false;
+    }
+    let h_name = HSTRING::from(name);
+    RegSetValueExW(hkey, &h_name, 0, REG_BINARY, Some(val)).is_ok()
+}
+
+unsafe fn enum_subkeys(hkey: HKEY) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let mut buf = vec![0u16; 256];
+        let mut len = buf.len() as u32;
+        let res = RegEnumKeyExW(
+            hkey,
+            idx,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+            None,
+            PWSTR::null(),
+            None,
+            None,
+        );
+        if res.is_err() {
+            break;
+        }
+        keys.push(String::from_utf16_lossy(&buf[..len as usize]));
+        idx += 1;
+    }
+    keys
+}
+
+/// Renames virtual mic endpoints to "180Hz Mic" / "180Hz Mic Input", sets unified 48,000 Hz
+/// PCM/float studio formats to prevent OS resampling artifacts, sets the app icon, and disables
+/// Windows SysFx APO enhancements on the virtual endpoints.
+fn configure_virtual_mic_devices(app_exe_path: &Path) -> Result<(), String> {
+    let fmt_48k_24bit = build_mmdevice_waveformat_48k(24, false);
+    let fmt_48k_float = build_mmdevice_waveformat_48k(32, true);
+    let icon_value = format!("{},0", app_exe_path.display());
+
+    let mut any_changed = false;
+
+    unsafe {
+        // 1. Update kernel driver MediaCategories friendly pin names so Windows preserves
+        // "180Hz Mic" / "180Hz Mic Input" across endpoint rebuilds.
+        let categories = [
+            (
+                "SYSTEM\\CurrentControlSet\\Control\\MediaCategories\\{23208800-570C-4682-BB53-7F12CE497910}",
+                VIRTUAL_MIC_CAPTURE_NAME,
+            ),
+            (
+                "SYSTEM\\CurrentControlSet\\Control\\MediaCategories\\{23208900-570C-4682-BB53-7F12CE497910}",
+                VIRTUAL_MIC_RENDER_NAME,
+            ),
+        ];
+        for (subkey_str, target_name) in categories {
+            let h_sub = HSTRING::from(subkey_str);
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &h_sub, 0, KEY_READ | KEY_SET_VALUE, &mut hkey).is_ok() {
+                any_changed |= reg_set_string_if_changed(hkey, "Name", target_name);
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
+    // 2. Poll up to 5s for PnP audio endpoint entries after fresh VB-CABLE install
+    let mut configured_endpoints = 0usize;
+    for attempt in 0..20 {
+        let mut matched_this_pass = 0usize;
+        for (flow, target_desc) in [
+            ("Capture", VIRTUAL_MIC_CAPTURE_NAME),
+            ("Render", VIRTUAL_MIC_RENDER_NAME),
+        ] {
+            let root_path = format!(
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\{}",
+                flow
+            );
+            unsafe {
+                let h_root = HSTRING::from(&root_path);
+                let mut h_flow = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    &h_root,
+                    0,
+                    KEY_READ | KEY_ENUMERATE_SUB_KEYS,
+                    &mut h_flow,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+
+                let guids = enum_subkeys(h_flow);
+                let _ = RegCloseKey(h_flow);
+
+                for guid in guids {
+                    let props_path = format!("{}\\{}\\Properties", root_path, guid);
+                    let h_props = HSTRING::from(&props_path);
+                    let mut h_prop_key = HKEY::default();
+                    if RegOpenKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        &h_props,
+                        0,
+                        KEY_QUERY_VALUE | KEY_READ | KEY_SET_VALUE,
+                        &mut h_prop_key,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+
+                    let driver_id = reg_read_string(h_prop_key, "{a8b865dd-2e3d-4094-ad97-e593a70c75d6},8");
+                    let desc = reg_read_string(h_prop_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+                    let iface = reg_read_string(h_prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+
+                    let is_vbcable =
+                        is_vbcable_endpoint_props(driver_id.as_deref(), desc.as_deref(), iface.as_deref());
+                    if is_vbcable {
+                        matched_this_pass += 1;
+                        any_changed |= reg_set_string_if_changed(
+                            h_prop_key,
+                            "{a45c254e-df1c-4efd-8020-67d146a850e0},2",
+                            target_desc,
+                        );
+                        any_changed |= reg_set_string_if_changed(
+                            h_prop_key,
+                            "{b3f8fa53-0004-438e-9003-51a46e139bfc},6",
+                            VIRTUAL_MIC_INTERFACE_NAME,
+                        );
+                        if app_exe_path.exists() {
+                            any_changed |= reg_set_string_if_changed(
+                                h_prop_key,
+                                "{259abffc-50a7-47ce-af08-68c9a7d73366},12",
+                                &icon_value,
+                            );
+                        }
+                        // Unify Capture & Render to exact 48,000 Hz stereo 24-bit PCM + 32-bit float mix
+                        any_changed |= reg_set_binary_if_changed(
+                            h_prop_key,
+                            "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0",
+                            &fmt_48k_24bit,
+                        );
+                        any_changed |= reg_set_binary_if_changed(
+                            h_prop_key,
+                            "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0",
+                            &fmt_48k_float,
+                        );
+                        any_changed |= reg_set_binary_if_changed(
+                            h_prop_key,
+                            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},2",
+                            &fmt_48k_float,
+                        );
+                        any_changed |= reg_set_binary_if_changed(
+                            h_prop_key,
+                            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3",
+                            &fmt_48k_float,
+                        );
+                    }
+                    let _ = RegCloseKey(h_prop_key);
+
+                    if is_vbcable {
+                        let fx_path = format!("{}\\{}\\FxProperties", root_path, guid);
+                        let h_fx = HSTRING::from(&fx_path);
+                        let mut h_fx_key = HKEY::default();
+                        if RegCreateKeyExW(
+                            HKEY_LOCAL_MACHINE,
+                            &h_fx,
+                            0,
+                            None,
+                            REG_OPTION_NON_VOLATILE,
+                            KEY_QUERY_VALUE | KEY_READ | KEY_SET_VALUE,
+                            None,
+                            &mut h_fx_key,
+                            None,
+                        )
+                        .is_ok()
+                        {
+                            // Disable Windows APO / Audio Enhancements so clean denoised audio is never altered
+                            any_changed |= reg_set_dword_if_changed(
+                                h_fx_key,
+                                "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5",
+                                1,
+                            );
+                            let _ = RegCloseKey(h_fx_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched_this_pass >= 2 || (attempt >= 8 && matched_this_pass >= 1) {
+            configured_endpoints = matched_this_pass;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    if configured_endpoints > 0 && any_changed {
+        // Reload Windows Audio endpoints so "180Hz Mic" and 48 kHz take effect immediately without reboot
+        let _ = Command::new("net.exe")
+            .args(["stop", "audiosrv", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("net.exe")
+            .args(["stop", "AudioEndpointBuilder", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("net.exe")
+            .args(["start", "AudioEndpointBuilder"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("net.exe")
+            .args(["start", "audiosrv"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
+    Ok(())
 }
 
 fn install_vbcable_driver() -> Result<(), String> {
@@ -257,13 +631,13 @@ fn set_run_key(exe_path: &Path, enable: bool) {
 fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
     if !silent {
         let welcome = "Welcome to 180hz nc Setup!\n\n\
-                       180hz nc is a real-time AI noise cancellation desktop app targeting quality equal to or better than Krisp with minimal CPU usage.\n\n\
+                       180hz nc is a real-time AI noise cancellation desktop app targeting studio voice clarity with extreme noise & echo cancellation.\n\n\
                        This installer includes:\n\
                        • 180hz nc Core Application & GUI\n\
-                       • Virtual Microphone Audio Driver (VB-CABLE)\n\
+                       • Virtual Microphone Audio Driver ('180Hz Mic')\n\
+                       • Studio 48,000 Hz Audio & SysFx Optimization\n\
                        • Security Certificate Verification\n\
-                       • Desktop and Start Menu Shortcuts\n\
-                       • Automatic 48,000 Hz Audio Setup\n\n\
+                       • Desktop and Start Menu Shortcuts\n\n\
                        Do you wish to continue with the installation?";
         let res = show_msg_box("180hz nc Setup", welcome, MB_YESNO | MB_ICONQUESTION);
         if res != IDYES {
@@ -348,8 +722,9 @@ fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
         let _ = fs::write(&uninst_path, APP_EXE);
     }
 
-    // Install Virtual Cable driver
+    // Install Virtual Cable driver and configure "180Hz Mic" endpoints (48 kHz + SysFx off)
     let _ = install_vbcable_driver();
+    let _ = configure_virtual_mic_devices(&exe_path);
 
     // Create Start Menu Shortcuts
     let start_menu_dir = PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs");
@@ -403,9 +778,10 @@ fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
     if !silent {
         let finished = "180hz nc has been successfully installed!\n\n\
                         • Application installed to: C:\\Program Files\\180hz nc\\\n\
-                        • Virtual Microphone Driver installed & active\n\
+                        • Virtual Microphone ('180Hz Mic') configured at 48,000 Hz\n\
                         • Desktop & Start Menu shortcuts created\n\
                         • Verified Publisher Certificate applied\n\n\
+                        Select '180Hz Mic' as your Microphone in Discord/Zoom/Teams.\n\n\
                         Launch 180hz nc now?";
         let res = show_msg_box("180hz nc Setup Completed", finished, MB_YESNO | MB_ICONINFORMATION);
         if res == IDYES {
@@ -499,6 +875,7 @@ fn run_uninstall(silent: bool) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_uninstall = args.iter().any(|a| a == "--uninstall" || a == "-u" || a == "/uninstall");
+    let is_configure_virtual = args.iter().any(|a| a == "--configure-virtual-mic");
     let is_silent = args.iter().any(|a| a == "--silent" || a == "-s" || a == "/S" || a == "/silent");
     let autostart = if args.iter().any(|a| a == "--autostart" || a == "-a") {
         Some(true)
@@ -515,7 +892,15 @@ fn main() {
         return;
     }
 
-    if is_uninstall {
+    if is_configure_virtual {
+        let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
+        let exe_path = PathBuf::from(&prog_files).join("180hz nc").join("180hz nc.exe");
+        if let Err(err) = configure_virtual_mic_devices(&exe_path) {
+            if !is_silent {
+                show_msg_box("Virtual Mic Setup Error", &err, MB_OK);
+            }
+        }
+    } else if is_uninstall {
         if let Err(err) = run_uninstall(is_silent) {
             show_msg_box("Uninstall Error", &err, MB_OK);
         }
@@ -529,6 +914,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mmdevice_waveformat_48k_studio_blobs() {
+        let pcm24 = build_mmdevice_waveformat_48k(24, false);
+        assert_eq!(
+            pcm24,
+            [
+                65, 0, 0, 0, 1, 0, 0, 0, 254, 255, 2, 0, 128, 187, 0, 0, 0, 101, 4, 0, 6, 0, 24, 0,
+                22, 0, 24, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113
+            ]
+        );
+
+        let f32_blob = build_mmdevice_waveformat_48k(32, true);
+        assert_eq!(
+            f32_blob,
+            [
+                65, 0, 0, 0, 1, 0, 0, 0, 254, 255, 2, 0, 128, 187, 0, 0, 0, 220, 5, 0, 8, 0, 32, 0,
+                22, 0, 32, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113
+            ]
+        );
+    }
+
+    #[test]
+    fn test_vbcable_endpoint_matching_for_180hz_mic_and_legacy() {
+        assert!(is_vbcable_endpoint_props(Some("VBAudioVACWDM"), None, None));
+        assert!(is_vbcable_endpoint_props(None, Some("CABLE Output"), Some("VB-Audio Virtual Cable")));
+        assert!(is_vbcable_endpoint_props(None, Some("180Hz Mic"), Some("180Hz NC")));
+        assert!(is_vbcable_endpoint_props(None, Some("180Hz Mic Input"), Some("180Hz NC")));
+        assert!(!is_vbcable_endpoint_props(Some("USB\\VID_1234"), Some("Microphone"), Some("USB Audio Device")));
+    }
 
     #[test]
     fn test_embedded_payloads_validity() {

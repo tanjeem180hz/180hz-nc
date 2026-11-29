@@ -155,6 +155,65 @@ impl PeakingFilter {
     }
 }
 
+/// Studio Broadcast Voice Enhancer (zero allocations, zero latency).
+/// Shapes denoised vocal output for richer, clearer communication:
+/// 1. Subtle low-mid chest warmth (+1.3 dB at 175 Hz)
+/// 2. Boxy room mud carve-out (-1.4 dB at 420 Hz)
+/// 3. Articulation & broadcast vocal presence (+1.8 dB at 3000 Hz)
+#[derive(Debug, Clone)]
+pub struct VoiceEnhancer {
+    warmth: PeakingFilter,
+    mud_cut: PeakingFilter,
+    presence: PeakingFilter,
+    enabled: bool,
+}
+
+impl VoiceEnhancer {
+    /// Creates a studio-tuned voice enhancer for the given sample rate.
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            warmth: PeakingFilter::new(sample_rate, 175.0, 1.3, 0.85),
+            mud_cut: PeakingFilter::new(sample_rate, 420.0, -1.4, 1.15),
+            presence: PeakingFilter::new(sample_rate, 3000.0, 1.8, 1.05),
+            enabled: true,
+        }
+    }
+
+    pub fn default_48k() -> Self {
+        Self::new(48000.0)
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn reset(&mut self) {
+        self.warmth.reset();
+        self.mud_cut.reset();
+        self.presence.reset();
+    }
+
+    /// Processes a denoised mono frame in-place, scaled smoothly by `intensity` (0.0..=1.0).
+    #[inline]
+    pub fn process_slice(&mut self, buffer: &mut [f32], intensity: f32) {
+        if !self.enabled || intensity <= 0.001 {
+            return;
+        }
+        let mix = intensity.clamp(0.0, 1.0);
+        for sample in buffer.iter_mut() {
+            let dry = *sample;
+            let eq = self.presence.process_sample(
+                self.mud_cut.process_sample(self.warmth.process_sample(dry)),
+            );
+            *sample = dry + mix * (eq - dry);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +264,34 @@ mod tests {
         // +6 dB means amplitude should double from 0.5 to ~1.0
         let max_val = signal[2800..].iter().copied().fold(0.0f32, f32::max);
         assert!((max_val - 1.0).abs() < 0.05, "Peaking boost expected ~1.0, got {}", max_val);
+    }
+
+    #[test]
+    fn test_voice_enhancer_shaping_and_silence() {
+        let mut enhancer = VoiceEnhancer::default_48k();
+        let sample_rate = 48000.0f32;
+
+        // 1. Mud frequency (~420 Hz) should be gently trimmed
+        let mut mud: Vec<f32> = (0..4800)
+            .map(|n| 0.25 * (2.0 * PI * 420.0 * (n as f32) / sample_rate).sin())
+            .collect();
+        enhancer.process_slice(&mut mud, 1.0);
+        let mud_peak = mud[2800..].iter().copied().fold(0.0f32, f32::max);
+        assert!(mud_peak < 0.24, "Expected gentle mud trim below 0.24, got {}", mud_peak);
+
+        // 2. Vocal presence (~3000 Hz) should be gently lifted
+        enhancer.reset();
+        let mut presence: Vec<f32> = (0..4800)
+            .map(|n| 0.25 * (2.0 * PI * 3000.0 * (n as f32) / sample_rate).sin())
+            .collect();
+        enhancer.process_slice(&mut presence, 1.0);
+        let pres_peak = presence[2800..].iter().copied().fold(0.0f32, f32::max);
+        assert!(pres_peak > 0.28, "Expected presence lift above 0.28, got {}", pres_peak);
+
+        // 3. Zero signal remains zero (no noise injection)
+        enhancer.reset();
+        let mut silence = vec![0.0f32; 480];
+        enhancer.process_slice(&mut silence, 1.0);
+        assert!(silence.iter().all(|&s| s == 0.0));
     }
 }

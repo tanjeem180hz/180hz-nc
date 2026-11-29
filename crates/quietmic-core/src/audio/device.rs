@@ -20,6 +20,35 @@ pub struct VirtualDeviceStatus {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeviceManager;
 
+/// Returns true if a capture endpoint name refers to the 180hz nc virtual microphone
+/// (supports both branded "180Hz Mic" and legacy VB-CABLE "CABLE Output").
+pub fn is_virtual_mic_capture_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    (lower.contains("180hz mic") && !lower.contains("180hz mic input"))
+        || lower.contains("180hz virtual mic")
+        || lower.contains("cable output")
+        || (lower.contains("cable") && lower.contains("vb-audio") && !lower.contains("input"))
+}
+
+/// Returns true if a render endpoint name refers to the internal virtual mic sink
+/// (supports both branded "180Hz Mic Input" and legacy VB-CABLE "CABLE Input").
+pub fn is_virtual_mic_render_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("180hz mic input")
+        || lower.contains("180hz virtual input")
+        || lower.contains("cable input")
+        || (lower.contains("cable") && lower.contains("vb-audio") && !lower.contains("output"))
+}
+
+/// Returns true if a device name belongs to any 180Hz virtual mic or VB-CABLE endpoint.
+pub fn is_virtual_audio_device_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    is_virtual_mic_capture_name(name)
+        || is_virtual_mic_render_name(name)
+        || lower.contains("180hz mic")
+        || lower.contains("vb-audio")
+}
+
 impl DeviceManager {
     pub fn new() -> Self {
         Self
@@ -37,8 +66,8 @@ impl DeviceManager {
 
         for dev in input_devices {
             if let Ok(name) = dev.name() {
-                // Filter out VB-CABLE Output from the mic selection list to avoid feedback loops
-                if name.to_lowercase().contains("cable output") {
+                // Filter out virtual mic capture endpoint ("180Hz Mic" / "CABLE Output") to avoid feedback loops
+                if is_virtual_mic_capture_name(&name) {
                     continue;
                 }
 
@@ -73,8 +102,7 @@ impl DeviceManager {
         if let Ok(outputs) = host.output_devices() {
             for dev in outputs {
                 if let Ok(name) = dev.name() {
-                    let lower = name.to_lowercase();
-                    if lower.contains("cable input") || (lower.contains("cable") && lower.contains("vb-audio")) {
+                    if is_virtual_mic_render_name(&name) {
                         cable_input = Some(name);
                         break;
                     }
@@ -82,12 +110,11 @@ impl DeviceManager {
             }
         }
 
-        // Check input devices (Zoom/Meet receive audio from here)
+        // Check input devices (Zoom/Meet/Discord receive cleaned audio from here)
         if let Ok(inputs) = host.input_devices() {
             for dev in inputs {
                 if let Ok(name) = dev.name() {
-                    let lower = name.to_lowercase();
-                    if lower.contains("cable output") || (lower.contains("cable") && lower.contains("vb-audio")) {
+                    if is_virtual_mic_capture_name(&name) {
                         cable_output = Some(name);
                         break;
                     }
@@ -130,14 +157,13 @@ impl DeviceManager {
 
         for dev in outputs {
             if let Ok(name) = dev.name() {
-                let lower = name.to_lowercase();
-                if lower.contains("cable input") || (lower.contains("cable") && lower.contains("vb-audio")) {
+                if is_virtual_mic_render_name(&name) {
                     return Ok(dev);
                 }
             }
         }
 
-        Err("VB-CABLE ('CABLE Input') not detected. Please install VB-CABLE virtual audio driver.".to_string())
+        Err("Virtual microphone sink ('180Hz Mic Input' / 'CABLE Input') not detected. Please run the 180hz nc installer.".to_string())
     }
 
     /// Finds the default output device (speakers or headphones) for AEC reference or Speaker Denoise.
@@ -160,9 +186,8 @@ impl DeviceManager {
 
         for dev in output_devices {
             if let Ok(name) = dev.name() {
-                let lower = name.to_lowercase();
-                // Strictly exclude virtual cables from monitoring output
-                if lower.contains("cable input") || lower.contains("cable output") || lower.contains("vb-audio") {
+                // Strictly exclude virtual mics/cables from monitoring output
+                if is_virtual_audio_device_name(&name) {
                     continue;
                 }
 
@@ -199,11 +224,8 @@ impl DeviceManager {
                 if let Ok(outputs) = host.output_devices() {
                     for dev in outputs {
                         if let Ok(name) = dev.name() {
-                            if name == target_trimmed {
-                                let lower = name.to_lowercase();
-                                if !lower.contains("cable input") && !lower.contains("cable output") && !lower.contains("vb-audio") {
-                                    return Ok(dev);
-                                }
+                            if name == target_trimmed && !is_virtual_audio_device_name(&name) {
+                                return Ok(dev);
                             }
                         }
                     }
@@ -211,11 +233,10 @@ impl DeviceManager {
             }
         }
 
-        // 1. Try system default output device if it is not VB-CABLE
+        // 1. Try system default output device if it is not a virtual cable
         if let Some(default_dev) = host.default_output_device() {
             if let Ok(name) = default_dev.name() {
-                let lower = name.to_lowercase();
-                if !lower.contains("cable input") && !lower.contains("cable output") && !lower.contains("vb-audio") {
+                if !is_virtual_audio_device_name(&name) {
                     return Ok(default_dev);
                 }
             }
@@ -225,8 +246,7 @@ impl DeviceManager {
         if let Ok(outputs) = host.output_devices() {
             for dev in outputs {
                 if let Ok(name) = dev.name() {
-                    let lower = name.to_lowercase();
-                    if !lower.contains("cable input") && !lower.contains("cable output") && !lower.contains("vb-audio") {
+                    if !is_virtual_audio_device_name(&name) {
                         return Ok(dev);
                     }
                 }
@@ -246,11 +266,30 @@ mod tests {
         let manager = DeviceManager::new();
         if let Ok(devices) = manager.list_output_devices() {
             for dev in devices {
-                let lower = dev.name.to_lowercase();
-                assert!(!lower.contains("cable input"), "Virtual cable leaked into monitor output list: {}", dev.name);
-                assert!(!lower.contains("cable output"), "Virtual cable leaked into monitor output list: {}", dev.name);
+                assert!(
+                    !is_virtual_audio_device_name(&dev.name),
+                    "Virtual device leaked into monitor output list: {}",
+                    dev.name
+                );
             }
         }
+    }
+
+    #[test]
+    fn test_virtual_mic_name_detection_branded_and_legacy() {
+        assert!(is_virtual_mic_capture_name("180Hz Mic (180Hz NC)"));
+        assert!(is_virtual_mic_capture_name("180Hz Mic (VB-Audio Virtual Cable)"));
+        assert!(is_virtual_mic_capture_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(!is_virtual_mic_capture_name("180Hz Mic Input (180Hz NC)"));
+        assert!(!is_virtual_mic_capture_name("Microphone (USB Audio Device)"));
+
+        assert!(is_virtual_mic_render_name("180Hz Mic Input (180Hz NC)"));
+        assert!(is_virtual_mic_render_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_virtual_mic_render_name("180Hz Mic (180Hz NC)"));
+
+        assert!(is_virtual_audio_device_name("180Hz Mic (180Hz NC)"));
+        assert!(is_virtual_audio_device_name("180Hz Mic Input (180Hz NC)"));
+        assert!(!is_virtual_audio_device_name("Speakers (Realtek High Definition Audio)"));
     }
 }
 

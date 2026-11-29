@@ -138,10 +138,9 @@ impl LiveMonitorController {
         let dev = device_manager.get_monitoring_output_device(output_device_name)?;
         let name = dev.name().unwrap_or_else(|_| "Default Audio Output".to_string());
 
-        // Safety verification: Exclude VB-CABLE from ever receiving monitor audio
-        let lower = name.to_lowercase();
-        if lower.contains("cable input") || lower.contains("cable output") || lower.contains("vb-audio") {
-            return Err("Cannot use VB-CABLE as live test monitor. Please select your headphones or speakers.".to_string());
+        // Safety verification: Exclude virtual mic devices ("180Hz Mic" / VB-CABLE) from ever receiving monitor audio
+        if crate::audio::device::is_virtual_audio_device_name(&name) {
+            return Err("Cannot use 180Hz Mic / VB-CABLE as live test monitor. Please select your headphones or speakers.".to_string());
         }
 
         tracing::info!("Starting Live Test monitor stream to: {}", name);

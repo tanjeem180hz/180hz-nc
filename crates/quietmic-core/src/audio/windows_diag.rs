@@ -63,7 +63,7 @@ impl SystemAudioDiagnostic {
 
         if !cable_status.is_installed {
             recommendations.push(
-                "VB-CABLE Driver is not detected. Please install VB-Audio Virtual Cable (from https://vb-audio.com/Cable/) and select 'CABLE Output' as your microphone in Zoom/Discord/Teams.".to_string(),
+                "180Hz Mic Virtual Driver is not detected. Please run the 180hz nc installer and select '180Hz Mic' as your microphone in Zoom/Discord/Teams.".to_string(),
             );
         }
 
@@ -75,7 +75,7 @@ impl SystemAudioDiagnostic {
         }
 
         // Always provide clear third-party meeting app guidance
-        let meeting_app_guidance = "In Discord, Zoom, and Teams: Select 'CABLE Output' as your Microphone. Turn OFF their built-in noise suppression (Krisp/RNNoise) and disable 'Automatically adjust mic volume' to prevent fighting 180hz nc.".to_string();
+        let meeting_app_guidance = "In Discord, Zoom, and Teams: Select '180Hz Mic' (or 'CABLE Output') as your Microphone. Turn OFF their built-in noise suppression (Krisp/RNNoise) and disable 'Automatically adjust mic volume' to prevent fighting 180hz nc.".to_string();
         recommendations.push(meeting_app_guidance.clone());
 
         let mic_boost_high_warning = false;
