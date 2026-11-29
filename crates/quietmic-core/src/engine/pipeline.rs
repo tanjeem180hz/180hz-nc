@@ -547,11 +547,11 @@ impl AudioPipeline {
             self.wet_buffer.copy_from_slice(&self.dry_buffer);
         }
 
-        // Restore natural dynamic speech level while strictly protecting output headroom (0.85 peak)
-        // so shouting / loud speech never drives the output stage into cracking or clipping.
+        // Restore natural dynamic speech level while protecting output headroom (0.86 peak
+        // so downstream studio EQ + peak-hold broadcast limiter stay free of saturation/cracking).
         let wet_peak = self.wet_buffer.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        let inv_gain = 1.0 / target_in_gain.max(0.15);
-        let max_safe_gain = if wet_peak > 1e-4 { 0.85 / wet_peak } else { inv_gain };
+        let inv_gain = (1.0 / target_in_gain.max(0.15)).min(3.5);
+        let max_safe_gain = if wet_peak > 1e-4 { 0.86 / wet_peak } else { inv_gain };
         let target_out_gain = inv_gain.min(max_safe_gain);
         if (target_out_gain - 1.0).abs() > 0.005 || (self.prev_out_restore_gain - 1.0).abs() > 0.005 {
             let n = self.wet_buffer.len().max(1) as f32;
@@ -563,38 +563,35 @@ impl AudioPipeline {
         }
         self.prev_out_restore_gain = target_out_gain;
 
-        // Step 5b: Post-Denoise Neural + Sensitivity Gating
-        // Combine cleaned signal energy with active engine speech confidence so loud pre-denoise
-        // room noise (> -44 dBFS) cannot keep the gate open when neural/spectral VAD sees no speech.
+        // Step 5b: Post-Denoise Neural + Sensitivity Gating (with click-free onset ramp)
         let post_energy_active = self.vad.update(&self.wet_buffer);
         let post_rms = {
             let sum_sq: f32 = self.wet_buffer.iter().map(|&x| x * x).sum();
             (sum_sq / self.wet_buffer.len().max(1) as f32).sqrt()
         };
-        if engine_speech_conf >= 0.55 {
+        if engine_speech_conf >= 0.50 {
             self.speech_onset_frames = self.speech_onset_frames.saturating_add(1);
         } else {
             self.speech_onset_frames = 0;
         }
         let is_active = if aec_far_end_only && self.strength >= 0.70 {
-            // AEC confirmed active speaker echo with NO double-talk: prevent leftover nonlinear speaker
-            // harmonics from opening the Discord mic gate unless strong sustained near-end speech occurs.
+            // AEC confirmed active speaker echo with NO double-talk: keep mic closed against speaker harmonics
             self.speech_onset_frames >= 2 && engine_speech_conf >= 0.78 && post_rms >= 0.04
         } else if self.strength >= 0.90 {
             if self.auto_sensitivity.is_enabled() && !self.auto_sensitivity.is_speech_active() {
-                // Reject isolated 1-frame single noise spikes unless sustained (>= 2 frames) neural speech is confirmed
-                self.speech_onset_frames >= 2 && engine_speech_conf >= 0.55
+                // Reject isolated 1-frame noise spikes while allowing genuine sustained speech (>= 2 frames)
+                self.speech_onset_frames >= 2 && engine_speech_conf >= 0.50
             } else {
-                (post_energy_active && (engine_speech_conf >= 0.34 || (post_rms >= 0.045 && engine_speech_conf >= 0.10)))
-                    || engine_speech_conf >= 0.50
-                    || (post_rms >= 0.08 && engine_speech_conf >= 0.15)
+                (post_energy_active && (engine_speech_conf >= 0.32 || (post_rms >= 0.04 && engine_speech_conf >= 0.10)))
+                    || engine_speech_conf >= 0.45
+                    || (post_rms >= 0.075 && engine_speech_conf >= 0.15)
             }
         } else {
             post_energy_active || engine_speech_conf >= 0.45
         };
 
         if !is_active && (self.strength >= 0.85 || (aec_far_end_only && self.strength >= 0.70)) {
-            // Smooth fade-to-zero eliminates all residual background noise & speaker echo in pauses
+            // Smooth fade-to-zero eliminates residual background noise & speaker echo in pauses
             for s in self.wet_buffer.iter_mut() {
                 self.post_gate_gain *= 0.970;
                 if self.post_gate_gain < 1e-4 {
@@ -603,8 +600,16 @@ impl AudioPipeline {
                 *s *= self.post_gate_gain;
             }
         } else {
-            // Instant zero-latency wake-up on speech onset, then run second-stage residual suppressor
-            self.post_gate_gain = 1.0;
+            // Smooth ~2.5 ms fade-in from silent pauses prevents word-onset step clicks/cracking!
+            if self.post_gate_gain < 0.999 {
+                for s in self.wet_buffer.iter_mut() {
+                    self.post_gate_gain += 0.025 * (1.0 - self.post_gate_gain);
+                    if self.post_gate_gain > 0.999 {
+                        self.post_gate_gain = 1.0;
+                    }
+                    *s *= self.post_gate_gain;
+                }
+            }
             self.residual.process_frame(&mut self.wet_buffer);
         }
 

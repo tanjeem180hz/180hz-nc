@@ -195,7 +195,66 @@ impl LiveMonitorController {
         let err_cb_active = Arc::clone(&self.is_active);
         let err_cb_error = Arc::clone(&self.last_error);
 
-        const PRE_ROLL_SAMPLES: usize = 960; // 20 ms cushion at 48 kHz
+        const PRE_ROLL_SAMPLES: usize = 1920; // 40 ms cushion at 48 kHz prevents USB WASAPI tearing/clicking
+
+        /// Pops `input_needed` A/B frames cleanly from the lock-free ring buffers.
+        /// Returns `false` if waiting for pre-roll or fades tail cleanly on short read.
+        fn pull_live_ab_buffers(
+            raw_cons_cb: &Arc<parking_lot::Mutex<ringbuf::HeapCons<f32>>>,
+            clean_cons_cb: &Arc<parking_lot::Mutex<ringbuf::HeapCons<f32>>>,
+            primed: &mut bool,
+            pre_roll: usize,
+            input_needed: usize,
+            scratch_raw: &mut [f32],
+            scratch_clean: &mut [f32],
+        ) -> bool {
+            let mut r_lock = raw_cons_cb.lock();
+            let mut c_lock = clean_cons_cb.lock();
+            let avail = r_lock.occupied_len().min(c_lock.occupied_len());
+
+            if !*primed {
+                if avail >= pre_roll {
+                    *primed = true;
+                } else {
+                    return false;
+                }
+            }
+
+            // Cap buffer overrun gently without causing massive audio jumps
+            if avail > 5760 {
+                let to_drop = (avail - 2400).min(input_needed);
+                for _ in 0..to_drop {
+                    let _ = r_lock.try_pop();
+                    let _ = c_lock.try_pop();
+                }
+            }
+
+            let avail_now = r_lock.occupied_len().min(c_lock.occupied_len());
+            let to_read = input_needed.min(avail_now);
+            for i in 0..to_read {
+                scratch_raw[i] = r_lock.try_pop().unwrap_or(0.0);
+                scratch_clean[i] = c_lock.try_pop().unwrap_or(0.0);
+            }
+            drop(r_lock);
+            drop(c_lock);
+
+            if to_read < input_needed {
+                let fade = to_read.min(48);
+                if fade > 0 {
+                    let start = to_read - fade;
+                    for j in 0..fade {
+                        let scale = 1.0 - ((j + 1) as f32 / fade as f32);
+                        scratch_raw[start + j] *= scale;
+                        scratch_clean[start + j] *= scale;
+                    }
+                }
+                scratch_raw[to_read..input_needed].fill(0.0);
+                scratch_clean[to_read..input_needed].fill(0.0);
+                *primed = false;
+            }
+            true
+        }
+
         let mut primed_i16 = false;
         let mut primed_f32 = false;
 
@@ -225,45 +284,17 @@ impl LiveMonitorController {
                             num_frames_needed
                         };
 
-                        let mut r_lock = raw_cons_cb.lock();
-                        let mut c_lock = clean_cons_cb.lock();
-                        let avail = r_lock.occupied_len().min(c_lock.occupied_len());
-
-                        if !primed_i16 {
-                            if avail >= PRE_ROLL_SAMPLES {
-                                primed_i16 = true;
-                            } else {
-                                data.fill(0);
-                                return;
-                            }
-                        }
-
-                        // Cap buffer overrun gently without causing massive 80ms audio jumps
-                        if avail > 4800 {
-                            let to_drop = (avail - 1920).min(input_needed);
-                            for _ in 0..to_drop {
-                                let _ = r_lock.try_pop();
-                                let _ = c_lock.try_pop();
-                            }
-                        }
-
-                        let avail_now = r_lock.occupied_len().min(c_lock.occupied_len());
-                        let to_read = input_needed.min(avail_now);
-                        for i in 0..to_read {
-                            scratch_raw[i] = r_lock.try_pop().unwrap_or(0.0);
-                            scratch_clean[i] = c_lock.try_pop().unwrap_or(0.0);
-                        }
-                        drop(r_lock);
-                        drop(c_lock);
-
-                        if to_read < input_needed {
-                            scratch_raw[to_read..input_needed].fill(0.0);
-                            scratch_clean[to_read..input_needed].fill(0.0);
-                            // Only un-prime if buffer is completely dry (to_read == 0)
-                            // This eliminates 33 Hz buffer flapping and vocal chopping!
-                            if to_read == 0 {
-                                primed_i16 = false;
-                            }
+                        if !pull_live_ab_buffers(
+                            &raw_cons_cb,
+                            &clean_cons_cb,
+                            &mut primed_i16,
+                            PRE_ROLL_SAMPLES,
+                            input_needed,
+                            &mut scratch_raw,
+                            &mut scratch_clean,
+                        ) {
+                            data.fill(0);
+                            return;
                         }
 
                         crossfade.process_frame(
@@ -346,45 +377,17 @@ impl LiveMonitorController {
                             num_frames_needed
                         };
 
-                        let mut r_lock = raw_cons_cb.lock();
-                        let mut c_lock = clean_cons_cb.lock();
-                        let avail = r_lock.occupied_len().min(c_lock.occupied_len());
-
-                        if !primed_f32 {
-                            if avail >= PRE_ROLL_SAMPLES {
-                                primed_f32 = true;
-                            } else {
-                                data.fill(0.0);
-                                return;
-                            }
-                        }
-
-                        // Cap buffer overrun gently without causing massive 80ms audio jumps
-                        if avail > 4800 {
-                            let to_drop = (avail - 1920).min(input_needed);
-                            for _ in 0..to_drop {
-                                let _ = r_lock.try_pop();
-                                let _ = c_lock.try_pop();
-                            }
-                        }
-
-                        let avail_now = r_lock.occupied_len().min(c_lock.occupied_len());
-                        let to_read = input_needed.min(avail_now);
-                        for i in 0..to_read {
-                            scratch_raw[i] = r_lock.try_pop().unwrap_or(0.0);
-                            scratch_clean[i] = c_lock.try_pop().unwrap_or(0.0);
-                        }
-                        drop(r_lock);
-                        drop(c_lock);
-
-                        if to_read < input_needed {
-                            scratch_raw[to_read..input_needed].fill(0.0);
-                            scratch_clean[to_read..input_needed].fill(0.0);
-                            // Only un-prime if buffer is completely dry (to_read == 0)
-                            // This eliminates 33 Hz buffer flapping and vocal chopping!
-                            if to_read == 0 {
-                                primed_f32 = false;
-                            }
+                        if !pull_live_ab_buffers(
+                            &raw_cons_cb,
+                            &clean_cons_cb,
+                            &mut primed_f32,
+                            PRE_ROLL_SAMPLES,
+                            input_needed,
+                            &mut scratch_raw,
+                            &mut scratch_clean,
+                        ) {
+                            data.fill(0.0);
+                            return;
                         }
 
                         // Perform smooth click-free A/B crossfade

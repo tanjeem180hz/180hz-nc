@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gui;
+
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,9 +21,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, IDYES, SW_SHOWNORMAL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, SW_SHOWNORMAL};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -628,33 +628,19 @@ fn set_run_key(exe_path: &Path, enable: bool) {
     }
 }
 
-fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
-    if !silent {
-        let welcome = "Welcome to 180hz nc Setup!\n\n\
-                       180hz nc is a real-time AI noise cancellation desktop app targeting studio voice clarity with extreme noise & echo cancellation.\n\n\
-                       This installer includes:\n\
-                       • 180hz nc Core Application & GUI\n\
-                       • Virtual Microphone Audio Driver ('180Hz Mic')\n\
-                       • Studio 48,000 Hz Audio & SysFx Optimization\n\
-                       • Security Certificate Verification\n\
-                       • Desktop and Start Menu Shortcuts\n\n\
-                       Do you wish to continue with the installation?";
-        let res = show_msg_box("180hz nc Setup", welcome, MB_YESNO | MB_ICONQUESTION);
-        if res != IDYES {
-            return Ok(());
-        }
-    }
-
-    // Install security certificate silently to verify publisher
+fn execute_install_steps(
+    autostart_enabled: bool,
+    on_progress: &mut dyn FnMut(u32, usize, &str),
+) -> Result<Option<PathBuf>, String> {
+    on_progress(10, 0, "Verifying and installing trusted security certificate...");
     install_trusted_certificate();
 
-    // Kill any existing instances
+    on_progress(22, 1, "Stopping existing instances and deploying application files...");
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "180hz nc.exe", "/IM", "180hz-nc.exe", "/IM", "180Hz-NC.exe", "/IM", "QuietMic.exe", "/IM", "quietmic-app.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 
-    // Clean up legacy shortcuts from Start Menu and Desktop
     let legacy_shortcuts = [
         PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\180Hz NC.lnk"),
         PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\QuietMic.lnk"),
@@ -684,13 +670,11 @@ fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
     let cli_exe_path = install_dir.join("180hz-nc.exe");
     let uninst_path = install_dir.join("Uninstall.exe");
 
-    // Write application executables to primary install dir
     fs::write(&exe_path, APP_EXE).map_err(|e| format!("Failed to install 180hz nc.exe: {}", e))?;
     let _ = fs::write(&cli_exe_path, APP_EXE);
     fs::write(install_dir.join("WebView2Loader.dll"), WEBVIEW2_LOADER)
         .map_err(|e| format!("Failed to install WebView2Loader.dll: {}", e))?;
 
-    // Also write WebView2Loader.dll to System32 and LocalAppData to ensure clean launch anywhere
     let sys32_loader = PathBuf::from("C:\\Windows\\System32\\WebView2Loader.dll");
     let _ = fs::write(&sys32_loader, WEBVIEW2_LOADER);
     if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
@@ -701,7 +685,6 @@ fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
         let _ = fs::write(user_app_dir.join("WebView2Loader.dll"), WEBVIEW2_LOADER);
     }
 
-    // Also update legacy directory so that existing pins/shortcuts launch without error
     if legacy_dir.exists() {
         let _ = fs::write(legacy_dir.join("180Hz-NC.exe"), APP_EXE);
         let _ = fs::write(legacy_dir.join("180hz nc.exe"), APP_EXE);
@@ -715,104 +698,79 @@ fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
         let _ = fs::write(legacy_quietmic.join("WebView2Loader.dll"), WEBVIEW2_LOADER);
     }
 
-    // Copy installer executable as Uninstaller
     if let Ok(current_exe) = std::env::current_exe() {
         let _ = fs::copy(&current_exe, &uninst_path);
     } else {
         let _ = fs::write(&uninst_path, APP_EXE);
     }
 
-    // Install Virtual Cable driver and configure "180Hz Mic" endpoints (48 kHz + SysFx off)
+    on_progress(45, 2, "Installing virtual microphone audio driver...");
     let _ = install_vbcable_driver();
+
+    on_progress(70, 3, "Configuring '180Hz Mic' studio 48,000 Hz endpoints...");
     let _ = configure_virtual_mic_devices(&exe_path);
 
-    // Create Start Menu Shortcuts
+    on_progress(90, 4, "Creating shortcuts & Windows registration...");
     let start_menu_dir = PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs");
     if start_menu_dir.exists() {
         let shortcut = start_menu_dir.join("180hz nc.lnk");
-        create_shortcut(&exe_path, &shortcut, "180hz nc - AI Noise Suppression");
+        create_shortcut(&exe_path, &shortcut, "180hz nc - Studio Noise & Echo Cancellation");
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
         let user_start_menu = PathBuf::from(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs");
         if user_start_menu.exists() {
             let shortcut = user_start_menu.join("180hz nc.lnk");
-            create_shortcut(&exe_path, &shortcut, "180hz nc - AI Noise Suppression");
+            create_shortcut(&exe_path, &shortcut, "180hz nc - Studio Noise & Echo Cancellation");
         }
     }
 
-    // Create Desktop Shortcuts
     let desktop_dir = PathBuf::from("C:\\Users\\Public\\Desktop");
     if desktop_dir.exists() {
         let shortcut = desktop_dir.join("180hz nc.lnk");
-        create_shortcut(&exe_path, &shortcut, "180hz nc - AI Noise Suppression");
+        create_shortcut(&exe_path, &shortcut, "180hz nc - Studio Noise & Echo Cancellation");
     }
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let user_desktop = PathBuf::from(&userprofile).join("Desktop");
         if user_desktop.exists() {
             let shortcut = user_desktop.join("180hz nc.lnk");
-            create_shortcut(&exe_path, &shortcut, "180hz nc - AI Noise Suppression");
+            create_shortcut(&exe_path, &shortcut, "180hz nc - Studio Noise & Echo Cancellation");
         }
     }
 
-    // Register Add/Remove Programs entry
     register_uninstall_entry(&install_dir, &exe_path, &uninst_path);
-
-    // Handle "Start 180hz nc with Windows"
-    let autostart_enabled = match autostart {
-        Some(val) => val,
-        None => {
-            if !silent {
-                let ask = "Would you like 180hz nc to start automatically with Windows (minimized to system tray)?\n\n(Recommended for continuous background noise cancellation)";
-                let res = show_msg_box("Start 180hz nc with Windows", ask, MB_YESNO | MB_ICONQUESTION);
-                res == IDYES
-            } else {
-                false
-            }
-        }
-    };
-
     if autostart_enabled {
         set_run_key(&exe_path, true);
     }
 
-    if !silent {
-        let finished = "180hz nc has been successfully installed!\n\n\
-                        • Application installed to: C:\\Program Files\\180hz nc\\\n\
-                        • Virtual Microphone ('180Hz Mic') configured at 48,000 Hz\n\
-                        • Desktop & Start Menu shortcuts created\n\
-                        • Verified Publisher Certificate applied\n\n\
-                        Select '180Hz Mic' as your Microphone in Discord/Zoom/Teams.\n\n\
-                        Launch 180hz nc now?";
-        let res = show_msg_box("180hz nc Setup Completed", finished, MB_YESNO | MB_ICONINFORMATION);
-        if res == IDYES {
-            let _ = Command::new(&exe_path).spawn();
-        }
-    }
-
-    Ok(())
+    on_progress(100, 5, "Installation complete!");
+    Ok(Some(exe_path))
 }
 
-fn run_uninstall(silent: bool) -> Result<(), String> {
-    if !silent {
-        let confirm = "Are you sure you want to completely uninstall 180hz nc from your computer?";
-        let res = show_msg_box("Uninstall 180hz nc", confirm, MB_YESNO | MB_ICONQUESTION);
-        if res != IDYES {
-            return Ok(());
-        }
+fn run_install(silent: bool, autostart: Option<bool>) -> Result<(), String> {
+    if silent {
+        let mut noop = |_: u32, _: usize, _: &str| {};
+        let _ = execute_install_steps(autostart.unwrap_or(false), &mut noop)?;
+        return Ok(());
     }
+    gui::run_gui_installer(gui::GuiFlow::Install, autostart, |auto, mut cb| {
+        execute_install_steps(auto, &mut *cb)
+    })
+}
 
-    // Kill running instances
+fn execute_uninstall_steps(
+    on_progress: &mut dyn FnMut(u32, usize, &str),
+) -> Result<Option<PathBuf>, String> {
+    on_progress(25, 0, "Stopping active 180hz nc background services...");
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "180hz nc.exe", "/IM", "180hz-nc.exe", "/IM", "180Hz-NC.exe", "/IM", "QuietMic.exe", "/IM", "quietmic-app.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 
-    // Remove Desktop shortcuts
+    on_progress(60, 1, "Removing shortcuts and Windows registry entries...");
     let _ = fs::remove_file(PathBuf::from("C:\\Users\\Public\\Desktop\\180hz nc.lnk"));
     let _ = fs::remove_file(PathBuf::from("C:\\Users\\Public\\Desktop\\180Hz NC.lnk"));
     let _ = fs::remove_file(PathBuf::from("C:\\Users\\Public\\Desktop\\QuietMic.lnk"));
 
-    // Remove Start Menu shortcuts
     let _ = fs::remove_file(PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\180hz nc.lnk"));
     let _ = fs::remove_file(PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\180Hz NC.lnk"));
     let _ = fs::remove_file(PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\QuietMic.lnk"));
@@ -828,7 +786,6 @@ fn run_uninstall(silent: bool) -> Result<(), String> {
         let _ = fs::remove_file(PathBuf::from(&userprof).join("Desktop\\QuietMic.lnk"));
     }
 
-    // Remove Registry Uninstall Entries
     unsafe {
         let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\180hz-nc");
         let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, &subkey);
@@ -838,15 +795,14 @@ fn run_uninstall(silent: bool) -> Result<(), String> {
         let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, &subkey_legacy2);
     }
 
-    // Remove Autostart Run key
     set_run_key(&PathBuf::new(), false);
 
+    on_progress(90, 2, "Scheduling final folder cleanup...");
     let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
     let install_dir = PathBuf::from(&prog_files).join("180hz nc");
     let legacy_dir = PathBuf::from(&prog_files).join("180Hz-NC");
     let legacy_quietmic = PathBuf::from(&prog_files).join("QuietMic");
 
-    // Create temporary cleanup script to delete the install directories after uninstaller exits
     let temp_script = std::env::temp_dir().join("180hznc_cleanup.bat");
     let script_content = format!(
         "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nrmdir /s /q \"{}\"\r\nrmdir /s /q \"{}\"\r\nrmdir /s /q \"{}\"\r\ndel \"%~f0\"\r\n",
@@ -861,15 +817,19 @@ fn run_uninstall(silent: bool) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 
-    if !silent {
-        show_msg_box(
-            "180hz nc Uninstalled",
-            "180hz nc has been successfully removed from your computer.",
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+    on_progress(100, 3, "Uninstallation complete.");
+    Ok(None)
+}
 
-    Ok(())
+fn run_uninstall(silent: bool) -> Result<(), String> {
+    if silent {
+        let mut noop = |_: u32, _: usize, _: &str| {};
+        let _ = execute_uninstall_steps(&mut noop)?;
+        return Ok(());
+    }
+    gui::run_gui_installer(gui::GuiFlow::Uninstall, None, |_, mut cb| {
+        execute_uninstall_steps(&mut *cb)
+    })
 }
 
 fn main() {

@@ -26,6 +26,7 @@ pub struct AutoSensitivityAdapter {
     // Speech level tracker
     speech_level_rms: f32,
     speech_active: bool,
+    speech_streak: u8,
     hangover_counter: usize,
 
     // Engine input normalization AGC
@@ -58,6 +59,7 @@ impl AutoSensitivityAdapter {
             warmup_calibrated: false,
             speech_level_rms: 0.10, // -20 dBFS initial speech level
             speech_active: false,
+            speech_streak: 0,
             hangover_counter: 0,
             current_input_gain: 1.0,
             target_input_gain: 1.0,
@@ -100,6 +102,7 @@ impl AutoSensitivityAdapter {
         self.warmup_calibrated = false;
         self.speech_level_rms = 0.10;
         self.speech_active = false;
+        self.speech_streak = 0;
         self.hangover_counter = 0;
         self.current_input_gain = 1.0;
         self.target_input_gain = 1.0;
@@ -154,9 +157,17 @@ impl AutoSensitivityAdapter {
         // 2. Speech activity detection
         let snr = frame_rms / self.noise_floor_rms;
         let crest_factor = peak / frame_rms;
-        // True speech includes normal conversational voice (crest < 4.8) and loud shouting/plosives (> 0.20 RMS)
-        let is_speech_instant = (snr > 2.8 && frame_rms > 0.004 && crest_factor < 4.8)
-            || (snr > 4.0 && frame_rms > 0.20 && crest_factor < 10.0);
+        // True speech: either normal crest (< 5.6) immediately, or sustained (2+ frames) dynamic speech (< 8.5)
+        // so single isolated room knocks/clicks never open the mic while natural USB mics stay uninterrupted.
+        let raw_speech_candidate = snr > 2.8 && frame_rms > 0.004 && crest_factor < 8.5;
+        if raw_speech_candidate {
+            self.speech_streak = self.speech_streak.saturating_add(1);
+        } else {
+            self.speech_streak = 0;
+        }
+        let is_speech_instant = (snr > 2.8 && frame_rms > 0.004 && crest_factor < 5.6)
+            || (self.speech_streak >= 2 && raw_speech_candidate)
+            || (snr > 4.0 && frame_rms > 0.20 && crest_factor < 10.5);
 
         if is_speech_instant {
             self.hangover_counter = Self::HANGOVER_FRAMES;

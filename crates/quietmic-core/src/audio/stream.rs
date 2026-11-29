@@ -374,7 +374,7 @@ impl AudioStreamController {
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
                     let mut last_out_sample = 0.0f32;
-                    const PRE_ROLL_SAMPLES: usize = 960;
+                    const PRE_ROLL_SAMPLES: usize = 1440;
                     dev.build_output_stream(
                         &out_cfg.into(),
                         move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
@@ -390,6 +390,7 @@ impl AudioStreamController {
                                     return;
                                 }
                             }
+                            let mut underrun_samples = 0usize;
                             if cable_channels > 1 {
                                 for frame in data.chunks_exact_mut(cable_channels) {
                                     let sample_f = match out_cons.try_pop() {
@@ -398,7 +399,8 @@ impl AudioStreamController {
                                             s
                                         }
                                         None => {
-                                            last_out_sample *= 0.90;
+                                            underrun_samples += 1;
+                                            last_out_sample *= 0.96;
                                             last_out_sample
                                         }
                                     };
@@ -406,6 +408,9 @@ impl AudioStreamController {
                                     for ch in frame.iter_mut() {
                                         *ch = sample_i;
                                     }
+                                }
+                                if underrun_samples >= data.len() / cable_channels {
+                                    primed = false;
                                 }
                             } else {
                                 for sample in data.iter_mut() {
@@ -415,11 +420,15 @@ impl AudioStreamController {
                                             s
                                         }
                                         None => {
-                                            last_out_sample *= 0.90;
+                                            underrun_samples += 1;
+                                            last_out_sample *= 0.96;
                                             last_out_sample
                                         }
                                     };
                                     *sample = (sample_f.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                }
+                                if underrun_samples >= data.len() {
+                                    primed = false;
                                 }
                             }
                         },
@@ -432,7 +441,7 @@ impl AudioStreamController {
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
                     let mut last_out_sample = 0.0f32;
-                    const PRE_ROLL_SAMPLES: usize = 960;
+                    const PRE_ROLL_SAMPLES: usize = 1440;
                     dev.build_output_stream(
                         &out_cfg.into(),
                         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -448,6 +457,7 @@ impl AudioStreamController {
                                     return;
                                 }
                             }
+                            let mut underrun_samples = 0usize;
                             if cable_channels > 1 {
                                 for frame in data.chunks_exact_mut(cable_channels) {
                                     let sample = match out_cons.try_pop() {
@@ -456,13 +466,17 @@ impl AudioStreamController {
                                             s
                                         }
                                         None => {
-                                            last_out_sample *= 0.90;
+                                            underrun_samples += 1;
+                                            last_out_sample *= 0.96;
                                             last_out_sample
                                         }
                                     };
                                     for ch in frame.iter_mut() {
                                         *ch = sample;
                                     }
+                                }
+                                if underrun_samples >= data.len() / cable_channels {
+                                    primed = false;
                                 }
                             } else {
                                 for sample in data.iter_mut() {
@@ -472,10 +486,14 @@ impl AudioStreamController {
                                             s
                                         }
                                         None => {
-                                            last_out_sample *= 0.90;
+                                            underrun_samples += 1;
+                                            last_out_sample *= 0.96;
                                             last_out_sample
                                         }
                                     };
+                                }
+                                if underrun_samples >= data.len() {
+                                    primed = false;
                                 }
                             }
                         },

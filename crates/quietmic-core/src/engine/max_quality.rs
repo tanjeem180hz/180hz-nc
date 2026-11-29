@@ -39,7 +39,7 @@ impl MaxQualityEngine {
         let mut denoiser = Denoiser::new();
         // 100 dB disables attenuation limit -> full neural suppression (Krisp level)
         denoiser.set_attenuation_limit(100.0);
-        // Default calibrated DFNet3 thresholds (-10.0 dB LSNR floor)
+        // Default calibrated DFNet3 thresholds (-10.0 dB LSNR floor preserves quiet speech & double-talk)
         denoiser.set_thresholds(-10.0, 30.0, 20.0);
         Self {
             denoiser,
@@ -183,12 +183,13 @@ impl DenoiseEngine for MaxQualityEngine {
         };
 
         if is_speech && self.suppression_factor > 0.01 {
-            self.speech_hangover = 15; // 150 ms hangover preserves natural word cadence
-            self.in_speech_env = self.in_speech_env * 0.90 + in_rms * 0.10;
-            self.out_speech_env = self.out_speech_env * 0.90 + out_rms * 0.10;
+            self.speech_hangover = 18; // 180 ms hangover preserves natural Bengali/English cadence without chops
+            self.in_speech_env = self.in_speech_env * 0.92 + in_rms * 0.08;
+            self.out_speech_env = self.out_speech_env * 0.92 + out_rms * 0.08;
+            // Preserve speech level cleanly through DFNet3 while capping frame peak safely at 0.82 (-1.7 dBFS)
             let ratio = (self.in_speech_env / self.out_speech_env.max(1e-4)).clamp(1.0, 2.75);
-            self.target_gain = if frame_peak * ratio > 0.86 {
-                (0.86 / frame_peak).min(ratio)
+            self.target_gain = if frame_peak * ratio > 0.82 {
+                (0.82 / frame_peak).min(ratio)
             } else {
                 ratio
             };
@@ -206,7 +207,7 @@ impl DenoiseEngine for MaxQualityEngine {
             self.target_gain = (1.0 - self.suppression_factor).clamp(0.0, 1.0);
         }
 
-        let slew = if self.target_gain > self.current_gain { 0.25 } else { 0.38 };
+        let slew = if self.target_gain > self.current_gain { 0.28 } else { 0.35 };
         self.current_gain += (self.target_gain - self.current_gain) * slew;
         if self.target_gain == 0.0 && self.current_gain < 1e-4 {
             self.current_gain = 0.0;
