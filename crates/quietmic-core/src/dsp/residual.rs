@@ -82,14 +82,14 @@ impl ResidualSuppressor {
         }
         let crest_factor = peak / frame_rms;
 
-        // Pitch periodicity check in speech fundamental range (120 Hz to 400 Hz)
+        // Pitch periodicity check covering adult male and female speech down to ~131 Hz (fine 3-sample step)
         let mut max_norm_corr = 0.0f32;
-        if frame.len() >= 360 {
-            let eval_len = 160;
+        if frame.len() >= 480 {
+            let eval_len = 110;
             let s0 = &frame[..eval_len];
             let e0: f32 = s0.iter().map(|&x| x * x).sum();
             if e0 > 1e-5 {
-                for lag in (120..=300).step_by(6) {
+                for lag in (96..=366).step_by(3) {
                     if lag + eval_len <= frame.len() {
                         let s_lag = &frame[lag..lag + eval_len];
                         let dot: f32 = s0.iter().zip(s_lag).map(|(&a, &b)| a * b).sum();
@@ -106,25 +106,28 @@ impl ResidualSuppressor {
             }
         }
 
-        // Voiced speech (natural USB/headset crest up to 8.0 or energetic loud voice) or genuine HF fricatives
-        let is_unvoiced_speech = high_e > low_e * 1.25
-            && frame_rms > (self.running_noise_floor * 2.5).max(0.006)
-            && crest_factor < 6.5;
-        let is_voiced_speech = ((max_norm_corr > 0.34 || (frame_rms > 0.025 && low_e > high_e * 1.6))
-            && crest_factor < 8.0
+        // Voiced speech (natural USB/headset crest up to 8.5 including male F0 and soft vowel valleys) or fricatives
+        let is_unvoiced_speech = high_e > low_e * 1.20
+            && frame_rms > (self.running_noise_floor * 2.4).max(0.006)
+            && crest_factor < 7.0;
+        let is_voiced_speech = ((max_norm_corr > 0.28
+            || (frame_rms > (self.running_noise_floor * 3.0).max(0.032) && low_e > high_e * 1.5))
+            && crest_factor < 8.5
             && frame_rms > 0.003)
-            || (max_norm_corr > 0.50 && crest_factor < 9.5 && frame_rms > 0.02)
-            || frame_rms > 0.12;
+            || (max_norm_corr > 0.45 && crest_factor < 10.0 && frame_rms > 0.012)
+            || frame_rms > 0.14;
         let is_speech = is_voiced_speech || is_unvoiced_speech;
 
-        // Update running noise floor and speech level trackers:
-        // Adapt noise floor during non-speech intervals (noise/hiss), freeze during speech
-        if !is_speech {
-            self.running_noise_floor += 0.05 * (frame_rms - self.running_noise_floor);
-        } else if frame_rms > self.running_noise_floor * 2.0 {
+        // Update running noise floor ONLY during non-pitched ambient intervals so continuous pitched
+        // speech never ratchets the noise floor upward and chops quiet syllables.
+        if !is_speech && frame_rms < 0.015 && max_norm_corr < 0.25 {
+            self.running_noise_floor += 0.04 * (frame_rms - self.running_noise_floor);
+        } else if frame_rms < self.running_noise_floor {
+            self.running_noise_floor += 0.08 * (frame_rms - self.running_noise_floor);
+        } else if is_speech && frame_rms > self.running_noise_floor * 2.0 {
             self.running_speech_level += 0.05 * (frame_rms - self.running_speech_level);
         }
-        self.running_noise_floor = self.running_noise_floor.clamp(1e-6, 0.05);
+        self.running_noise_floor = self.running_noise_floor.clamp(1e-6, 0.012);
         self.running_speech_level = self.running_speech_level.clamp(0.01, 1.0);
 
         let snr = frame_rms / self.running_noise_floor;

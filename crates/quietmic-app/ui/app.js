@@ -27,7 +27,7 @@ function mockInvoke(cmd, args) {
         mode: 'MaxQuality',
         strength: 1.0,
         bypass: false,
-        aec_enabled: true,
+        aec_enabled: false,
         auto_sensitivity: true,
       });
     case 'get_metrics': {
@@ -39,7 +39,7 @@ function mockInvoke(cmd, args) {
         raw_waveform: wave,
         clean_waveform: wave,
         suppression_active: true,
-        aec_enabled: true,
+        aec_enabled: false,
       });
     }
     case 'toggle_live_test':

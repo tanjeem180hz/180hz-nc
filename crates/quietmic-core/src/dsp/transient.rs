@@ -63,10 +63,10 @@ impl TransientSuppressor {
             high_e += s_high * s_high;
         }
 
-        // 2. Pitch periodicity check (150 Hz to 500 Hz)
-        let eval_len = 200;
+        // 2. Pitch periodicity check covering adult male & female speech (130 Hz to 500 Hz + 2nd harmonics)
+        let eval_len = 110;
         let min_lag = 96;
-        let max_lag = 280;
+        let max_lag = 365;
         if samples.len() < max_lag + eval_len {
             return false;
         }
@@ -91,10 +91,11 @@ impl TransientSuppressor {
             }
         }
 
-        // Harmonic pitch periodicity, strong vowel dominance, or energetic loud voice (> 0.16 RMS)
-        max_norm_corr > 0.40
-            || (low_e > high_e * 2.5 && max_norm_corr > 0.25)
-            || (frame_rms > 0.16 && low_e > high_e * 0.5)
+        // Harmonic pitch periodicity, strong vowel dominance, or energetic unvoiced speech / loud plosive
+        max_norm_corr > 0.36
+            || (low_e > high_e * 2.0 && max_norm_corr > 0.22)
+            || (frame_rms > 0.05 && low_e > high_e * 0.25)
+            || frame_rms > 0.12
     }
 
     /// Processes an in-place frame (e.g. 480 samples).
@@ -123,12 +124,12 @@ impl TransientSuppressor {
                     || (deriv > 0.30 && transient_ratio > 35.0));
 
             if is_impulse {
-                // Clamped transient attenuation (-34 dB) with 2.5 ms burst hold
+                // Rapid smooth click ducking with 2.5 ms burst hold (< 0.25 peak on sample 0)
                 self.hold_counter = 120;
-                self.suppression_gain = 0.02;
+                self.suppression_gain += 0.78 * (0.04 - self.suppression_gain);
             } else if self.hold_counter > 0 {
                 self.hold_counter -= 1;
-                self.suppression_gain = 0.02;
+                self.suppression_gain += 0.35 * (0.04 - self.suppression_gain);
             } else {
                 // Smooth exponential recovery to unity
                 self.suppression_gain += self.recovery_rate * (1.0 - self.suppression_gain);

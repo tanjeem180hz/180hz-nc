@@ -65,8 +65,16 @@ impl HighPassFilter {
     #[inline(always)]
     pub fn process_sample(&mut self, input: f32) -> f32 {
         let output = self.b0 * input + self.s1;
-        self.s1 = self.b1 * input - self.a1 * output + self.s2;
-        self.s2 = self.b2 * input - self.a2 * output;
+        let mut s1 = self.b1 * input - self.a1 * output + self.s2;
+        let mut s2 = self.b2 * input - self.a2 * output;
+        if s1.abs() < 1e-18 {
+            s1 = 0.0;
+        }
+        if s2.abs() < 1e-18 {
+            s2 = 0.0;
+        }
+        self.s1 = s1;
+        self.s2 = s2;
         output
     }
 
@@ -142,8 +150,16 @@ impl PeakingFilter {
     #[inline(always)]
     pub fn process_sample(&mut self, input: f32) -> f32 {
         let output = self.b0 * input + self.s1;
-        self.s1 = self.b1 * input - self.a1 * output + self.s2;
-        self.s2 = self.b2 * input - self.a2 * output;
+        let mut s1 = self.b1 * input - self.a1 * output + self.s2;
+        let mut s2 = self.b2 * input - self.a2 * output;
+        if s1.abs() < 1e-18 {
+            s1 = 0.0;
+        }
+        if s2.abs() < 1e-18 {
+            s2 = 0.0;
+        }
+        self.s1 = s1;
+        self.s2 = s2;
         output
     }
 

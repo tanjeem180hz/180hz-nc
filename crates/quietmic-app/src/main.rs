@@ -773,10 +773,10 @@ fn main() {
     tracing::info!("Starting 180hz nc application");
 
     let mut config = AppConfig::load();
-    // Automatically enable all core protection features whenever the app opens
+    // Enable core noise protection features whenever the app opens; keep Echo Cancellation OFF initially
     config.bypass = false;
     config.muted = false;
-    config.aec_enabled = true;
+    config.aec_enabled = false;
     config.auto_sensitivity = true;
     if config.mode == "None" || config.mode == "Bypass" {
         config.mode = "MaxQuality".to_string();

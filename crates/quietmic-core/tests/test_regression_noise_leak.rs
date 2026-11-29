@@ -569,7 +569,7 @@ fn test_auto_sensitivity_blocks_extra_single_noise_spike() {
     pipeline.set_mode(EngineMode::MaxQuality);
     pipeline.set_strength(1.0);
     pipeline.set_auto_sensitivity(true);
-    assert!(pipeline.is_aec_enabled(), "AEC should be activated by default on new AudioPipeline");
+    assert!(!pipeline.is_aec_enabled(), "AEC should start OFF by default on initial launch");
 
     let mut scratch = Vec::with_capacity(490);
     let mut rng = SimpleRng(0xBAD_5EED);

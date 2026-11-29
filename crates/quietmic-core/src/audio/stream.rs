@@ -255,8 +255,44 @@ unsafe impl Send for AudioStreamController {}
 unsafe impl Sync for AudioStreamController {}
 
 impl AudioStreamController {
-    /// Buffer capacity in samples (~100 ms headroom for lock-free SPSC queues).
-    pub const RB_CAPACITY: usize = 4800;
+    /// Buffer capacity in samples (200 ms headroom at 48 kHz for lock-free SPSC queues).
+    pub const RB_CAPACITY: usize = 9600;
+
+    /// Pulls `needed` samples from the render ring buffer with pre-roll gating and
+    /// click-free 48-sample tail fade-out on unexpected starvation (prevents 100 Hz buzz).
+    fn pop_render_block(
+        out_cons: &mut ringbuf::HeapCons<f32>,
+        primed: &mut bool,
+        pre_roll: usize,
+        scratch: &mut [f32],
+    ) -> bool {
+        let needed = scratch.len();
+        if !*primed {
+            if out_cons.occupied_len() >= pre_roll {
+                *primed = true;
+            } else {
+                return false;
+            }
+        }
+        let avail = out_cons.occupied_len();
+        let to_read = needed.min(avail);
+        for slot in scratch.iter_mut().take(to_read) {
+            *slot = out_cons.try_pop().unwrap_or(0.0);
+        }
+        if to_read < needed {
+            let fade = to_read.min(48);
+            if fade > 0 {
+                let start = to_read - fade;
+                for j in 0..fade {
+                    let scale = 1.0 - ((j + 1) as f32 / fade as f32);
+                    scratch[start + j] *= scale;
+                }
+            }
+            scratch[to_read..needed].fill(0.0);
+            *primed = false;
+        }
+        true
+    }
 
     /// Starts real-time capture from mic, processing pipeline in MMCSS Pro Audio thread,
     /// and output to VB-CABLE virtual microphone.
@@ -368,13 +404,15 @@ impl AudioStreamController {
             let out_cfg = dev.default_output_config()
                 .map_err(|e| format!("Failed to get output config: {}", e))?;
 
+            const PRE_ROLL_SAMPLES: usize = 1440; // 30 ms pre-roll matched to DriftCompensator default_48k()
+            const MAX_RENDER_SCRATCH: usize = 4096;
+
             let stream = match out_cfg.sample_format() {
                 cpal::SampleFormat::I16 => {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
-                    let mut last_out_sample = 0.0f32;
-                    const PRE_ROLL_SAMPLES: usize = 1440;
+                    let mut render_scratch = vec![0.0f32; MAX_RENDER_SCRATCH];
                     dev.build_output_stream(
                         &out_cfg.into(),
                         move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
@@ -382,53 +420,28 @@ impl AudioStreamController {
                                 data.fill(0);
                                 return;
                             }
-                            if !primed {
-                                if out_cons.occupied_len() >= PRE_ROLL_SAMPLES {
-                                    primed = true;
-                                } else {
-                                    data.fill(0);
-                                    return;
-                                }
+                            let frames_needed = (data.len() / cable_channels).min(MAX_RENDER_SCRATCH);
+                            if !Self::pop_render_block(
+                                &mut out_cons,
+                                &mut primed,
+                                PRE_ROLL_SAMPLES,
+                                &mut render_scratch[..frames_needed],
+                            ) {
+                                data.fill(0);
+                                return;
                             }
-                            let mut underrun_samples = 0usize;
                             if cable_channels > 1 {
-                                for frame in data.chunks_exact_mut(cable_channels) {
-                                    let sample_f = match out_cons.try_pop() {
-                                        Some(s) => {
-                                            last_out_sample = s;
-                                            s
-                                        }
-                                        None => {
-                                            underrun_samples += 1;
-                                            last_out_sample *= 0.96;
-                                            last_out_sample
-                                        }
-                                    };
+                                for (idx, frame) in data.chunks_exact_mut(cable_channels).enumerate() {
+                                    let sample_f = if idx < frames_needed { render_scratch[idx] } else { 0.0 };
                                     let sample_i = (sample_f.clamp(-1.0, 1.0) * 32767.0) as i16;
                                     for ch in frame.iter_mut() {
                                         *ch = sample_i;
                                     }
                                 }
-                                if underrun_samples >= data.len() / cable_channels {
-                                    primed = false;
-                                }
                             } else {
-                                for sample in data.iter_mut() {
-                                    let sample_f = match out_cons.try_pop() {
-                                        Some(s) => {
-                                            last_out_sample = s;
-                                            s
-                                        }
-                                        None => {
-                                            underrun_samples += 1;
-                                            last_out_sample *= 0.96;
-                                            last_out_sample
-                                        }
-                                    };
+                                for (idx, sample) in data.iter_mut().enumerate() {
+                                    let sample_f = if idx < frames_needed { render_scratch[idx] } else { 0.0 };
                                     *sample = (sample_f.clamp(-1.0, 1.0) * 32767.0) as i16;
-                                }
-                                if underrun_samples >= data.len() {
-                                    primed = false;
                                 }
                             }
                         },
@@ -440,8 +453,7 @@ impl AudioStreamController {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
                     let mut primed = false;
-                    let mut last_out_sample = 0.0f32;
-                    const PRE_ROLL_SAMPLES: usize = 1440;
+                    let mut render_scratch = vec![0.0f32; MAX_RENDER_SCRATCH];
                     dev.build_output_stream(
                         &out_cfg.into(),
                         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -449,51 +461,26 @@ impl AudioStreamController {
                                 data.fill(0.0);
                                 return;
                             }
-                            if !primed {
-                                if out_cons.occupied_len() >= PRE_ROLL_SAMPLES {
-                                    primed = true;
-                                } else {
-                                    data.fill(0.0);
-                                    return;
-                                }
+                            let frames_needed = (data.len() / cable_channels).min(MAX_RENDER_SCRATCH);
+                            if !Self::pop_render_block(
+                                &mut out_cons,
+                                &mut primed,
+                                PRE_ROLL_SAMPLES,
+                                &mut render_scratch[..frames_needed],
+                            ) {
+                                data.fill(0.0);
+                                return;
                             }
-                            let mut underrun_samples = 0usize;
                             if cable_channels > 1 {
-                                for frame in data.chunks_exact_mut(cable_channels) {
-                                    let sample = match out_cons.try_pop() {
-                                        Some(s) => {
-                                            last_out_sample = s;
-                                            s
-                                        }
-                                        None => {
-                                            underrun_samples += 1;
-                                            last_out_sample *= 0.96;
-                                            last_out_sample
-                                        }
-                                    };
+                                for (idx, frame) in data.chunks_exact_mut(cable_channels).enumerate() {
+                                    let sample = if idx < frames_needed { render_scratch[idx] } else { 0.0 };
                                     for ch in frame.iter_mut() {
                                         *ch = sample;
                                     }
                                 }
-                                if underrun_samples >= data.len() / cable_channels {
-                                    primed = false;
-                                }
                             } else {
-                                for sample in data.iter_mut() {
-                                    *sample = match out_cons.try_pop() {
-                                        Some(s) => {
-                                            last_out_sample = s;
-                                            s
-                                        }
-                                        None => {
-                                            underrun_samples += 1;
-                                            last_out_sample *= 0.96;
-                                            last_out_sample
-                                        }
-                                    };
-                                }
-                                if underrun_samples >= data.len() {
-                                    primed = false;
+                                for (idx, sample) in data.iter_mut().enumerate() {
+                                    *sample = if idx < frames_needed { render_scratch[idx] } else { 0.0 };
                                 }
                             }
                         },

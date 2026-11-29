@@ -20,42 +20,50 @@ impl DriftCompensator {
         Self {
             target_fill: target_fill_samples as f32,
             smoothed_fill: target_fill_samples as f32,
-            smoothing_factor: 0.01, // Slow exponential moving average
+            smoothing_factor: 0.03,
             drift_threshold: tolerance_samples as f32,
             consecutive_adjustments: 0,
         }
     }
 
     /// Default configuration for 48 kHz 10 ms frames with 3-frame target cushion (30 ms)
-    /// and +/-12.5 ms tolerance window so normal USB/WASAPI callback jitter never drops samples.
+    /// and +/-10.4 ms tolerance window (`[940, 1940]`) so normal USB/WASAPI jitter stays transparent
+    /// while sustained crystal drift up to +/-2000+ ppm stays safely bounded forever.
     pub fn default_48k() -> Self {
-        Self::new(1440, 600)
+        Self::new(1440, 500)
     }
 
     /// Updates observed buffer fill count and returns the sample adjustment count (-1, 0, or +1).
     /// - `0`: No adjustment needed (clocks are aligned).
-    /// - `-1`: Buffer is accumulating samples (input faster than output); skip 1 sample smoothly.
+    /// - `-1`: Buffer is accumulating samples (input faster than output); drop 1 smoothed sample.
     /// - `+1`: Buffer is draining samples (input slower than output); insert 1 interpolated sample.
     pub fn update(&mut self, current_fill: usize) -> i32 {
         self.smoothed_fill += self.smoothing_factor * (current_fill as f32 - self.smoothed_fill);
         let error = self.smoothed_fill - self.target_fill;
+        let abs_err = error.abs();
 
-        if error > self.drift_threshold {
-            // Overfill: input running faster than output
+        if abs_err > self.drift_threshold {
+            let ratio = abs_err / self.drift_threshold.max(1.0);
+            let interval = if ratio >= 1.25 {
+                1 // Rapid drift tracking (> 1000 ppm USB crystal mismatch or bursts)
+            } else if ratio >= 1.12 {
+                3 // Strong USB crystal drift (~694 ppm)
+            } else if ratio >= 1.04 {
+                7 // Moderate USB crystal drift (~298 ppm)
+            } else {
+                16 // Gentle tracking (~130 ppm)
+            };
+
             self.consecutive_adjustments += 1;
-            // Space adjustments generously to prevent pitch modulation
-            if self.consecutive_adjustments >= 25 {
+            if self.consecutive_adjustments >= interval {
                 self.consecutive_adjustments = 0;
-                self.smoothed_fill -= 1.0;
-                return -1;
-            }
-        } else if error < -self.drift_threshold {
-            // Underfill: input running slower than output
-            self.consecutive_adjustments += 1;
-            if self.consecutive_adjustments >= 25 {
-                self.consecutive_adjustments = 0;
-                self.smoothed_fill += 1.0;
-                return 1;
+                if error > 0.0 {
+                    self.smoothed_fill -= 1.0;
+                    return -1;
+                } else {
+                    self.smoothed_fill += 1.0;
+                    return 1;
+                }
             }
         } else {
             self.consecutive_adjustments = 0;
@@ -64,10 +72,10 @@ impl DriftCompensator {
         0
     }
 
-    /// Picks the minimum-slope index inside the middle half of the frame so dropping/inserting
+    /// Picks the minimum-slope index inside the middle region of `frame` so dropping/inserting
     /// a sample occurs at the flattest crest/trough point with virtually zero audible click.
     #[inline]
-    fn find_min_slope_idx(frame: &[f32]) -> usize {
+    pub fn find_min_slope_idx(frame: &[f32]) -> usize {
         let start = (frame.len() / 4).max(1);
         let end = (frame.len() * 3 / 4).min(frame.len().saturating_sub(2)).max(start);
         let mut best_idx = frame.len() / 2;
@@ -80,6 +88,29 @@ impl DriftCompensator {
             }
         }
         best_idx
+    }
+
+    /// Blends out one sample at `idx` in-place across `buf[..len]` -> returns `len - 1`.
+    #[inline]
+    pub fn drop_sample_smooth_in_place(buf: &mut [f32], len: usize, idx: usize) -> usize {
+        if len < 4 || idx + 2 >= len {
+            return len;
+        }
+        buf[idx] = 0.5 * (buf[idx] + buf[idx + 1]);
+        buf.copy_within((idx + 2)..len, idx + 1);
+        len - 1
+    }
+
+    /// Inserts one interpolated sample at `idx` in-place across `buf[..len]` (requires `buf.len() > len`).
+    #[inline]
+    pub fn insert_sample_smooth_in_place(buf: &mut [f32], len: usize, idx: usize) -> usize {
+        if len < 4 || idx == 0 || idx >= len || len >= buf.len() {
+            return len;
+        }
+        let inserted = 0.5 * (buf[idx - 1] + buf[idx]);
+        buf.copy_within(idx..len, idx + 1);
+        buf[idx] = inserted;
+        len + 1
     }
 
     /// Adjusts an audio frame using minimum-slope linear interpolation when drift correction triggers.

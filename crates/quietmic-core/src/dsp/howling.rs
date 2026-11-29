@@ -124,8 +124,8 @@ impl HowlingDetector {
             false
         };
 
-        // Feedback signature: High sustained energy + purely sinusoidal crest factor (< 1.80) + tight pitch period stability
-        if crest_factor < 1.80 && is_tonal {
+        // Feedback signature: High sustained energy + purely sinusoidal crest factor (< 1.62) + tight pitch period stability
+        if crest_factor < 1.62 && is_tonal {
             self.consecutive_howl_frames += 1;
             if self.consecutive_howl_frames >= self.howl_trigger_frames {
                 self.triggered = true;

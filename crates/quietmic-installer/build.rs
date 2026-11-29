@@ -8,6 +8,8 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/installer.manifest");
     println!("cargo:rerun-if-changed=resources/icon.ico");
     println!("cargo:rerun-if-changed=resources/app.exe");
+    println!("cargo:rerun-if-changed=../../target/release/quietmic-launcher.exe");
+    println!("cargo:rerun-if-changed=../../target/release/quietmic-app.exe");
     println!("cargo:rerun-if-changed=resources/WebView2Loader.dll");
     println!("cargo:rerun-if-changed=resources/vbcable_pack.zip");
     println!("cargo:rerun-if-changed=resources/180hz_cert.cer");

@@ -122,11 +122,11 @@
 
   document.body.appendChild(liveMicBtn);
 
-  // 2b. Inject Echo Cancellation Toggle button directly below Live Mic button
+  // 2b. Inject Echo Cancellation Toggle button directly below Live Mic button (starts OFF on launch)
   const aecToggleBtn = document.createElement('button');
   aecToggleBtn.type = 'button';
   aecToggleBtn.id = 'aecToggleBtn';
-  aecToggleBtn.className = 'live-mic-toggle-btn aec-toggle-btn active';
+  aecToggleBtn.className = 'live-mic-toggle-btn aec-toggle-btn';
   aecToggleBtn.setAttribute('aria-label', 'Toggle Echo Cancellation');
   aecToggleBtn.title = 'Echo Cancellation';
 
@@ -144,7 +144,7 @@
 
   // 3. State & Toggle Logic
   let isLiveMicActive = false;
-  let isAecActive = true;
+  let isAecActive = false;
   let aecSyncIgnoreUntil = 0;
 
   async function toggleLiveMic() {

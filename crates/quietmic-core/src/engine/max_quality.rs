@@ -25,11 +25,18 @@ pub struct MaxQualityEngine {
     out_speech_env: f32,
     speech_hangover: usize,
     far_end_echo_only: bool,
+    df_rescue_blend: f32,
+    rnn_speech_streak: u32,
+    df_collapse_streak: u32,
+    df_soft_squash_streak: u32,
     limiter: SoftLimiter,
     scratch_in: Box<[f32; Self::FRAME_SIZE]>,
     scratch_out: Box<[f32; Self::FRAME_SIZE]>,
     rnnoise_scratch_in: Box<[f32; Self::FRAME_SIZE]>,
     rnnoise_scratch_out: Box<[f32; Self::FRAME_SIZE]>,
+    rnn_delay_ring: Box<[f32; Self::FRAME_SIZE]>,
+    rnn_delay_pos: usize,
+    rnn_vad_prev: f32,
 }
 
 impl MaxQualityEngine {
@@ -39,8 +46,9 @@ impl MaxQualityEngine {
         let mut denoiser = Denoiser::new();
         // 100 dB disables attenuation limit -> full neural suppression (Krisp level)
         denoiser.set_attenuation_limit(100.0);
-        // Default calibrated DFNet3 thresholds (-10.0 dB LSNR floor preserves quiet speech & double-talk)
-        denoiser.set_thresholds(-10.0, 30.0, 20.0);
+        // Wide LSNR floor (-40 dB) prevents dfn3_rs from hard-muting valid soft/loud speech harmonics
+        // during dynamic loudness shifts; dual-neural gating cleanly handles pure noise pauses.
+        denoiser.set_thresholds(-40.0, 30.0, 20.0);
         Self {
             denoiser,
             rnnoise: DenoiseState::new(),
@@ -54,11 +62,18 @@ impl MaxQualityEngine {
             out_speech_env: 0.10,
             speech_hangover: 10,
             far_end_echo_only: false,
+            df_rescue_blend: 0.0,
+            rnn_speech_streak: 0,
+            df_collapse_streak: 0,
+            df_soft_squash_streak: 0,
             limiter: SoftLimiter::default_preset(),
             scratch_in: Box::new([0.0f32; Self::FRAME_SIZE]),
             scratch_out: Box::new([0.0f32; Self::FRAME_SIZE]),
             rnnoise_scratch_in: Box::new([0.0f32; Self::FRAME_SIZE]),
             rnnoise_scratch_out: Box::new([0.0f32; Self::FRAME_SIZE]),
+            rnn_delay_ring: Box::new([0.0f32; Self::FRAME_SIZE]),
+            rnn_delay_pos: 0,
+            rnn_vad_prev: 0.0,
         }
     }
 
@@ -68,13 +83,13 @@ impl MaxQualityEngine {
         self.suppression_factor = f;
         if f >= 0.99 {
             self.denoiser.set_attenuation_limit(100.0);
-            self.denoiser.set_thresholds(-10.0, 30.0, 20.0);
+            self.denoiser.set_thresholds(-40.0, 30.0, 20.0);
         } else if f <= 0.01 {
             self.denoiser.set_attenuation_limit(0.0);
-            self.denoiser.set_thresholds(-10.0, 30.0, 20.0);
+            self.denoiser.set_thresholds(-40.0, 30.0, 20.0);
         } else {
             self.denoiser.set_attenuation_limit(f * 50.0);
-            self.denoiser.set_thresholds(-10.0, 30.0, 20.0);
+            self.denoiser.set_thresholds(-40.0, 30.0, 20.0);
         }
     }
 
@@ -125,10 +140,17 @@ impl DenoiseEngine for MaxQualityEngine {
         self.out_speech_env = 0.10;
         self.speech_hangover = 10;
         self.far_end_echo_only = false;
+        self.df_rescue_blend = 0.0;
+        self.rnn_speech_streak = 0;
+        self.df_collapse_streak = 0;
+        self.df_soft_squash_streak = 0;
         self.scratch_in.fill(0.0);
         self.scratch_out.fill(0.0);
         self.rnnoise_scratch_in.fill(0.0);
         self.rnnoise_scratch_out.fill(0.0);
+        self.rnn_delay_ring.fill(0.0);
+        self.rnn_delay_pos = 0;
+        self.rnn_vad_prev = 0.0;
     }
 
     #[inline]
@@ -150,46 +172,149 @@ impl DenoiseEngine for MaxQualityEngine {
         self.scratch_in.copy_from_slice(&in_frame[..Self::FRAME_SIZE]);
         self.last_lsnr = self.denoiser.process(&self.scratch_in, &mut self.scratch_out);
 
-        // Run RNNoise in parallel on DFNet3-denoised signal purely as a zero-delay neural VAD verifier
+        // Run RNNoise in parallel on input directly, then align by DFNet3's 30 ms (1440-sample)
+        // algorithmic latency so VAD never starves and continuous-speech crossfading stays phase-locked.
         const SCALE_TO_16BIT: f32 = 32768.0;
+        const SCALE_FROM_16BIT: f32 = 1.0 / 32768.0;
         let in_energy: f32 = self.scratch_in.iter().map(|&x| x * x).sum();
         let in_rms = (in_energy / Self::FRAME_SIZE as f32).sqrt();
-        let mut out_energy = 0.0f32;
+        let mut df_energy = 0.0f32;
         let mut frame_peak = 0.0f32;
         for (i, &s) in self.scratch_out.iter().enumerate() {
-            out_energy += s * s;
+            df_energy += s * s;
             let a = s.abs();
             if a > frame_peak {
                 frame_peak = a;
             }
-            self.rnnoise_scratch_in[i] = s * SCALE_TO_16BIT;
+            self.rnnoise_scratch_in[i] = self.scratch_in[i] * SCALE_TO_16BIT;
         }
-        let out_rms = (out_energy / Self::FRAME_SIZE as f32).sqrt();
-        self.rnnoise_vad = self
+        let df_rms = (df_energy / Self::FRAME_SIZE as f32).sqrt();
+        // Compute un-delayed RNNoise output RMS & speech VAD for zero-latency speech onset detection,
+        // while filling the 10 ms phase-alignment ring buffer for click-free dual-neural blending.
+        let vad_now = self
             .rnnoise
             .process_frame(&mut *self.rnnoise_scratch_out, &*self.rnnoise_scratch_in);
+        let vad_delayed = self.rnn_vad_prev;
+        self.rnn_vad_prev = vad_now;
 
-        // Dual-neural Krisp-grade speech gate: rejects extra single noise bursts from silence
-        // while keeping ongoing loud speech/plosives (speech_hangover > 0) open without chopping.
-        // When AEC confirms pure far-end speaker audio with no double-talk, require overwhelming
-        // near-end speech confidence so nonlinear echo residue cannot keep the gate or makeup open.
+        let mut rnn_raw_energy = 0.0f32;
+        let mut rnn_energy = 0.0f32;
+        for i in 0..Self::FRAME_SIZE {
+            let raw_s = self.rnnoise_scratch_out[i] * SCALE_FROM_16BIT;
+            rnn_raw_energy += raw_s * raw_s;
+            let aligned_s = self.rnn_delay_ring[self.rnn_delay_pos];
+            self.rnn_delay_ring[self.rnn_delay_pos] = raw_s;
+            self.rnn_delay_pos = (self.rnn_delay_pos + 1) % Self::FRAME_SIZE;
+            self.rnnoise_scratch_in[i] = aligned_s;
+            rnn_energy += aligned_s * aligned_s;
+        }
+        let rnn_raw_rms = (rnn_raw_energy / Self::FRAME_SIZE as f32).sqrt();
+        let rnn_rms = (rnn_energy / Self::FRAME_SIZE as f32).sqrt();
+
+        if vad_now >= 0.55 && (rnn_raw_rms > 0.008 || rnn_rms > 0.008) {
+            self.rnn_speech_streak = self.rnn_speech_streak.saturating_add(1);
+        } else if vad_now < 0.40 {
+            self.rnn_speech_streak = 0;
+        }
+
+        let onset_rnn_speech = (vad_now >= 0.72 && rnn_raw_rms >= in_rms * 0.35)
+            || (vad_now >= 0.82 && in_rms > 0.015);
+        let sustained_rnn_speech =
+            self.rnn_speech_streak >= 3 && vad_delayed >= 0.55 && vad_now >= 0.45 && rnn_rms >= in_rms * 0.38;
+        let severe_df_collapse = sustained_rnn_speech
+            && ((self.last_lsnr < 12.0 && df_rms < rnn_rms * 0.15)
+                || (self.last_lsnr < -2.2 && df_rms < rnn_rms * 0.45));
+        if severe_df_collapse {
+            self.df_collapse_streak = self.df_collapse_streak.saturating_add(1);
+        } else {
+            self.df_collapse_streak = 0;
+        }
+        if sustained_rnn_speech
+            && ((self.last_lsnr > 12.0 && df_rms < rnn_rms * 0.52) || df_rms < rnn_rms * 0.38)
+        {
+            self.df_soft_squash_streak = self.df_soft_squash_streak.saturating_add(1);
+        } else {
+            self.df_soft_squash_streak = 0;
+        }
+
+        // Gate RNNoise VAD contribution strictly when DFNet3 detects low LSNR noisy floor
+        // (prevents 0 dB SNR background typing+fan noise from opening MaxQuality gate), while preserving
+        // instant speech onset detection and continuous speech continuity under overdrive or long monologues.
+        self.rnnoise_vad = if self.last_lsnr < -2.0 && !sustained_rnn_speech && !onset_rnn_speech {
+            vad_delayed.min(0.20)
+        } else {
+            vad_delayed.max(vad_now)
+        };
+
+        // Seamless phase-locked dual-neural rescue: engages rapidly on acute overdrive/collapse
+        // or when DFNet3 over-attenuates quiet continuous syllables during verified clean speech (>= 20 ms).
+        let need_rescue = !self.far_end_echo_only
+            && (self.df_collapse_streak >= 2 || self.df_soft_squash_streak >= 2);
+        let target_rescue = if need_rescue { 1.0f32 } else { 0.0f32 };
+        let start_rescue = self.df_rescue_blend;
+        let rescue_slew = if target_rescue > self.df_rescue_blend { 0.48 } else { 0.18 };
+        self.df_rescue_blend += (target_rescue - self.df_rescue_blend) * rescue_slew;
+        if self.df_rescue_blend < 0.001 && target_rescue == 0.0 {
+            self.df_rescue_blend = 0.0;
+        }
+        if start_rescue > 0.001 || self.df_rescue_blend > 0.001 {
+            let end_rescue = self.df_rescue_blend;
+            frame_peak = 0.0;
+            let mut blended_e = 0.0f32;
+            for i in 0..Self::FRAME_SIZE {
+                let t = i as f32 / Self::FRAME_SIZE as f32;
+                let b = start_rescue + (end_rescue - start_rescue) * t;
+                let rnn_s = self.rnnoise_scratch_in[i];
+                let mixed = self.scratch_out[i] * (1.0 - b) + rnn_s * b;
+                self.scratch_out[i] = mixed;
+                blended_e += mixed * mixed;
+                frame_peak = frame_peak.max(mixed.abs());
+            }
+            let out_rms_blended = (blended_e / Self::FRAME_SIZE as f32).sqrt();
+            return self.finish_frame(in_rms, out_rms_blended, frame_peak, out_frame);
+        }
+
+        self.finish_frame(in_rms, df_rms, frame_peak, out_frame)
+    }
+}
+
+impl MaxQualityEngine {
+    #[inline]
+    fn finish_frame(
+        &mut self,
+        in_rms: f32,
+        out_rms: f32,
+        frame_peak: f32,
+        out_frame: &mut [f32],
+    ) -> Result<(), String> {
         let is_speech = if self.far_end_echo_only {
             out_rms > 0.032 && self.last_lsnr > 3.0 && self.rnnoise_vad >= 0.65
         } else {
             (self.last_lsnr > -1.0 && out_rms > 0.0012)
                 || (self.last_lsnr > -6.0 && self.rnnoise_vad >= 0.25 && out_rms > 0.0025)
-                || (self.last_lsnr > -10.0 && out_rms > 0.015)
-                || (out_rms > 0.045 && (self.speech_hangover > 0 || self.rnnoise_vad >= 0.22))
+                || (self.rnnoise_vad >= 0.35 && out_rms > 0.0025)
+                || (self.last_lsnr > -12.0 && out_rms > 0.012)
+                || (in_rms > 0.06 && out_rms > 0.008)
+                || (out_rms > 0.035 && (self.speech_hangover > 0 || self.rnnoise_vad >= 0.20))
         };
 
         if is_speech && self.suppression_factor > 0.01 {
             self.speech_hangover = 18; // 180 ms hangover preserves natural Bengali/English cadence without chops
-            self.in_speech_env = self.in_speech_env * 0.92 + in_rms * 0.08;
-            self.out_speech_env = self.out_speech_env * 0.92 + out_rms * 0.08;
-            // Preserve speech level cleanly through DFNet3 while capping frame peak safely at 0.82 (-1.7 dBFS)
-            let ratio = (self.in_speech_env / self.out_speech_env.max(1e-4)).clamp(1.0, 2.75);
-            self.target_gain = if frame_peak * ratio > 0.82 {
-                (0.82 / frame_peak).min(ratio)
+            let env_decay = if in_rms < self.in_speech_env * 0.5 { 0.82 } else { 0.92 };
+            self.in_speech_env = self.in_speech_env * env_decay + in_rms * (1.0 - env_decay);
+            self.out_speech_env = self.out_speech_env * env_decay + out_rms * (1.0 - env_decay);
+            // Preserve clean syllable troughs without distorting noisy low-LSNR mixtures:
+            // when DFNet3 reports high clean SNR (> +14 dB) yet transiently over-attenuates a soft
+            // syllable valley, gently compensate immediately rather than waiting on slow EMA lag.
+            let env_ratio = (self.in_speech_env / self.out_speech_env.max(1e-4)).clamp(1.0, 4.5);
+            let clean_valley_ratio = if self.last_lsnr > 14.0 && out_rms > 0.0015 && in_rms < 0.09 {
+                (in_rms / out_rms).clamp(1.0, 4.5)
+            } else {
+                1.0
+            };
+            let ratio = env_ratio.max(clean_valley_ratio).clamp(1.0, 4.5);
+            self.target_gain = if frame_peak * ratio > 0.84 {
+                (0.84 / frame_peak).min(ratio)
             } else {
                 ratio
             };
@@ -207,14 +332,23 @@ impl DenoiseEngine for MaxQualityEngine {
             self.target_gain = (1.0 - self.suppression_factor).clamp(0.0, 1.0);
         }
 
-        let slew = if self.target_gain > self.current_gain { 0.28 } else { 0.35 };
+        let slew = if self.target_gain > self.current_gain {
+            if in_rms < 0.09 { 0.65 } else { 0.35 }
+        } else {
+            0.35
+        };
         self.current_gain += (self.target_gain - self.current_gain) * slew;
         if self.target_gain == 0.0 && self.current_gain < 1e-4 {
             self.current_gain = 0.0;
         }
 
         // Sample-by-sample continuous linear interpolation (lerp) prevents frame-boundary clicks
-        let start_gain = self.prev_gain;
+        // while clamping hot onset step-ups so quiet->scream transitions never overshoot sample 0.
+        let start_gain = if frame_peak > 0.25 && self.prev_gain > 1.35 {
+            self.prev_gain.min(0.65 / frame_peak)
+        } else {
+            self.prev_gain
+        };
         let end_gain = self.current_gain;
         for i in 0..Self::FRAME_SIZE {
             let t = i as f32 / Self::FRAME_SIZE as f32;

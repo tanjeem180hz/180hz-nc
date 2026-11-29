@@ -58,6 +58,7 @@ pub struct AudioPipeline {
     residual: ResidualSuppressor,
     voice_enhancer: VoiceEnhancer,
     smoother: GainSmoother,
+    input_limiter: SoftLimiter,
     limiter: SoftLimiter,
     comfort_noise: ComfortNoiseGenerator,
     drift_compensator: DriftCompensator,
@@ -71,6 +72,7 @@ pub struct AudioPipeline {
     strength: f32, // 0.0 to 1.0
     post_gate_gain: f32,
     speech_onset_frames: u8,
+    speech_gate_hangover: u8,
     prev_in_auto_gain: f32,
     prev_out_restore_gain: f32,
     frame_size: usize,
@@ -99,7 +101,7 @@ impl AudioPipeline {
         vad.set_auto_sensitivity(false);
 
         let mut aec = EchoCanceller::default_preset();
-        aec.set_enabled(true);
+        aec.set_enabled(false);
 
         Ok(Self {
             mode: EngineMode::MaxQuality,
@@ -113,6 +115,7 @@ impl AudioPipeline {
             residual: ResidualSuppressor::default_preset(),
             voice_enhancer: VoiceEnhancer::default_48k(),
             smoother: GainSmoother::default_48k(),
+            input_limiter: SoftLimiter::new(0.58),
             limiter: SoftLimiter::default_preset(),
             comfort_noise: ComfortNoiseGenerator::default_preset(),
             drift_compensator: DriftCompensator::default_48k(),
@@ -126,6 +129,7 @@ impl AudioPipeline {
             strength: 1.0,
             post_gate_gain: 1.0,
             speech_onset_frames: 0,
+            speech_gate_hangover: 0,
             prev_in_auto_gain: 1.0,
             prev_out_restore_gain: 1.0,
             frame_size: Self::FRAME_SAMPLES,
@@ -489,23 +493,38 @@ impl AudioPipeline {
         }
 
         // Automatic loudness & headroom adjustment across ALL modes:
-        // - In Light/Standard/VoiceIsolation, normalize quiet and loud speech smoothly.
-        // - In MaxQuality (DFNet3), leave quiet/normal speech at 1.0x and smoothly attenuate loud
-        //   input (> -12 dBFS / hot peaks) before neural inference so loud speech never clips or distorts.
+        // - Keep neural inference inside sweet-spot headroom (<= 0.58 peak) even at sample 0 of an
+        //   unexpected +12 dBFS scream so DFNet3/RNNoise never saturate or crackle.
+        let wet_pre_peak = self.wet_buffer.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let instant_in_cap = if wet_pre_peak > 0.58 { 0.58 / wet_pre_peak } else { 1.0 };
         let target_in_gain = match self.active_engine {
-            ActiveEngine::MaxQuality(_) => auto_in_gain.min(1.0),
-            _ => auto_in_gain,
+            ActiveEngine::MaxQuality(_) => auto_in_gain.min(1.0).min(instant_in_cap),
+            _ => {
+                if wet_pre_peak > 0.65 {
+                    auto_in_gain.min(0.65 / wet_pre_peak)
+                } else {
+                    auto_in_gain
+                }
+            }
         };
         let has_in_auto_gain = (target_in_gain - 1.0).abs() > 0.005 || (self.prev_in_auto_gain - 1.0).abs() > 0.005;
         if has_in_auto_gain {
             let n = self.wet_buffer.len().max(1) as f32;
-            let start_g = self.prev_in_auto_gain;
+            let start_g = if target_in_gain < self.prev_in_auto_gain && wet_pre_peak > 0.58 {
+                self.prev_in_auto_gain.min(instant_in_cap)
+            } else {
+                self.prev_in_auto_gain
+            };
             for (i, s) in self.wet_buffer.iter_mut().enumerate() {
                 let t = (i + 1) as f32 / n;
                 *s *= start_g + (target_in_gain - start_g) * t;
             }
         }
         self.prev_in_auto_gain = target_in_gain;
+        // Pre-engine peak-hold broadcast safety shield runs continuously in MaxQuality so its envelope stays smooth
+        if matches!(self.active_engine, ActiveEngine::MaxQuality(_)) {
+            self.input_limiter.process_slice(&mut self.wet_buffer);
+        }
 
         // Step 5: Process through Denoise Engine
         // Neural & subband engines continuously process frames to maintain adapted recurrent state
@@ -547,15 +566,20 @@ impl AudioPipeline {
             self.wet_buffer.copy_from_slice(&self.dry_buffer);
         }
 
-        // Restore natural dynamic speech level while protecting output headroom (0.86 peak
-        // so downstream studio EQ + peak-hold broadcast limiter stay free of saturation/cracking).
+        // Compressed broadcast loudness restoration with strict anti-overload protection:
+        // Preserves 1:1 natural dynamics across normal/moderate speech (-25 to -3 dBFS) while
+        // keeping extreme screams (+0 to +12 dBFS) warm and completely free of clipping static.
         let wet_peak = self.wet_buffer.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        let inv_gain = (1.0 / target_in_gain.max(0.15)).min(3.5);
-        let max_safe_gain = if wet_peak > 1e-4 { 0.86 / wet_peak } else { inv_gain };
-        let target_out_gain = inv_gain.min(max_safe_gain);
+        let desired_restore = if target_in_gain >= 0.45 {
+            (1.0 / target_in_gain).min(2.25)
+        } else {
+            (2.25 * (0.45 / target_in_gain.max(0.06)).powf(0.35)).min(3.4)
+        };
+        let max_safe_gain = if wet_peak > 1e-4 { 0.84 / wet_peak } else { desired_restore };
+        let target_out_gain = desired_restore.min(max_safe_gain);
         if (target_out_gain - 1.0).abs() > 0.005 || (self.prev_out_restore_gain - 1.0).abs() > 0.005 {
             let n = self.wet_buffer.len().max(1) as f32;
-            let start_g = self.prev_out_restore_gain;
+            let start_g = self.prev_out_restore_gain.min(max_safe_gain);
             for (i, s) in self.wet_buffer.iter_mut().enumerate() {
                 let t = (i + 1) as f32 / n;
                 *s *= start_g + (target_out_gain - start_g) * t;
@@ -563,7 +587,7 @@ impl AudioPipeline {
         }
         self.prev_out_restore_gain = target_out_gain;
 
-        // Step 5b: Post-Denoise Neural + Sensitivity Gating (with click-free onset ramp)
+        // Step 5b: Post-Denoise Neural + Sensitivity Gating (with click-free onset ramp & hangover)
         let post_energy_active = self.vad.update(&self.wet_buffer);
         let post_rms = {
             let sum_sq: f32 = self.wet_buffer.iter().map(|&x| x * x).sum();
@@ -574,7 +598,7 @@ impl AudioPipeline {
         } else {
             self.speech_onset_frames = 0;
         }
-        let is_active = if aec_far_end_only && self.strength >= 0.70 {
+        let raw_active = if aec_far_end_only && self.strength >= 0.70 {
             // AEC confirmed active speaker echo with NO double-talk: keep mic closed against speaker harmonics
             self.speech_onset_frames >= 2 && engine_speech_conf >= 0.78 && post_rms >= 0.04
         } else if self.strength >= 0.90 {
@@ -589,6 +613,23 @@ impl AudioPipeline {
         } else {
             post_energy_active || engine_speech_conf >= 0.45
         };
+
+        if raw_active {
+            // Short 30 ms bridge prevents mid-word consonant dips without trailing noise leakage
+            self.speech_gate_hangover = if aec_far_end_only { 0 } else { 3 };
+        } else if self.speech_gate_hangover > 0 && !aec_far_end_only {
+            self.speech_gate_hangover -= 1;
+        }
+        let is_active = raw_active || (!aec_far_end_only && self.speech_gate_hangover > 0 && post_rms >= 0.02);
+
+        if !raw_active && self.speech_gate_hangover == 0 && engine_speech_conf < 0.28 && self.auto_sensitivity.is_enabled() {
+            let dry_rms = {
+                let sum_sq: f32 = self.dry_buffer.iter().map(|&x| x * x).sum();
+                (sum_sq / self.dry_buffer.len().max(1) as f32).sqrt()
+            };
+            // Feed confirmed settled non-speech ambient level back to AutoSensitivity floor tracker
+            self.auto_sensitivity.observe_noise_hint(dry_rms);
+        }
 
         if !is_active && (self.strength >= 0.85 || (aec_far_end_only && self.strength >= 0.70)) {
             // Smooth fade-to-zero eliminates residual background noise & speaker echo in pauses

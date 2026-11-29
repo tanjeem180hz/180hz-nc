@@ -8,34 +8,34 @@
 
 | Mode | AEC Enabled | Mean Frame (µs) | P99 Frame (µs) | Max Frame (µs) | RTF | Heap Allocs/Frame | Peak RAM (MB) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Light (RNNoise)** | No | **58.8 µs** | 94.1 µs | 3132.0 µs | **0.0059** | **0** | 34.12 MB |
-| **Light (RNNoise)** | Yes | **61.4 µs** | 81.6 µs | 208.0 µs | **0.0062** | **0** | 34.12 MB |
-| **Standard (DeepFilterNet3)** | No | **30.3 µs** | 42.4 µs | 225.0 µs | **0.0031** | **0** | 34.12 MB |
-| **Standard (DeepFilterNet3)** | Yes | **34.2 µs** | 45.2 µs | 262.0 µs | **0.0035** | **0** | 34.12 MB |
-| **Voice Isolation** | No | **61.0 µs** | 69.0 µs | 86.0 µs | **0.0062** | **0** | 34.12 MB |
-| **Voice Isolation** | Yes | **65.4 µs** | 81.5 µs | 153.0 µs | **0.0066** | **0** | 34.12 MB |
+| **Light (RNNoise)** | No | **61.3 µs** | 90.2 µs | 4938.0 µs | **0.0062** | **0** | 34.08 MB |
+| **Light (RNNoise)** | Yes | **65.1 µs** | 94.1 µs | 249.0 µs | **0.0066** | **0** | 34.08 MB |
+| **Standard (DeepFilterNet3)** | No | **33.2 µs** | 51.0 µs | 178.0 µs | **0.0034** | **0** | 34.08 MB |
+| **Standard (DeepFilterNet3)** | Yes | **37.6 µs** | 54.5 µs | 194.0 µs | **0.0038** | **0** | 34.08 MB |
+| **Voice Isolation** | No | **64.3 µs** | 119.2 µs | 222.0 µs | **0.0065** | **0** | 34.08 MB |
+| **Voice Isolation** | Yes | **69.3 µs** | 131.5 µs | 251.0 µs | **0.0070** | **0** | 34.08 MB |
 
 ## 2. Objective Speech Quality & Noise Suppression Matrix
 
 | Scenario | Mode | AEC | Input SNR | Output SNR | ΔSNR | DNSMOS SIG | DNSMOS BAK | DNSMOS OVRL |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Keyboard_Clicks_-5dB_SNR | Light (RNNoise) | No | -5.0 dB | 2.8 dB | **7.8 dB** | 3.20 | 2.50 | **2.89** |
-| Keyboard_Clicks_-5dB_SNR | Light (RNNoise) | Yes | -5.0 dB | 2.8 dB | **7.8 dB** | 3.20 | 2.50 | **2.89** |
-| Keyboard_Clicks_-5dB_SNR | Standard (DeepFilterNet3) | No | -5.0 dB | 4.0 dB | **9.0 dB** | 3.31 | 2.67 | **3.02** |
-| Keyboard_Clicks_-5dB_SNR | Standard (DeepFilterNet3) | Yes | -5.0 dB | 4.0 dB | **9.0 dB** | 3.31 | 2.67 | **3.02** |
-| Keyboard_Clicks_+0dB_SNR | Light (RNNoise) | No | -0.0 dB | 3.0 dB | **3.0 dB** | 3.21 | 2.52 | **2.90** |
-| Keyboard_Clicks_+0dB_SNR | Light (RNNoise) | Yes | -0.0 dB | 3.0 dB | **3.0 dB** | 3.21 | 2.52 | **2.90** |
-| Keyboard_Clicks_+0dB_SNR | Standard (DeepFilterNet3) | No | -0.0 dB | 4.3 dB | **4.3 dB** | 3.32 | 2.69 | **3.04** |
-| Keyboard_Clicks_+0dB_SNR | Standard (DeepFilterNet3) | Yes | -0.0 dB | 4.3 dB | **4.3 dB** | 3.32 | 2.69 | **3.04** |
-| Keyboard_Clicks_+5dB_SNR | Light (RNNoise) | No | 5.0 dB | 3.2 dB | **-1.8 dB** | 3.23 | 2.56 | **2.93** |
-| Keyboard_Clicks_+5dB_SNR | Light (RNNoise) | Yes | 5.0 dB | 3.2 dB | **-1.8 dB** | 3.23 | 2.56 | **2.93** |
-| Keyboard_Clicks_+5dB_SNR | Standard (DeepFilterNet3) | No | 5.0 dB | 4.5 dB | **-0.4 dB** | 3.34 | 2.72 | **3.06** |
-| Keyboard_Clicks_+5dB_SNR | Standard (DeepFilterNet3) | Yes | 5.0 dB | 4.5 dB | **-0.4 dB** | 3.34 | 2.72 | **3.06** |
-| Keyboard_Clicks_+10dB_SNR | Light (RNNoise) | No | 10.0 dB | 3.3 dB | **-6.7 dB** | 3.24 | 2.57 | **2.94** |
-| Keyboard_Clicks_+10dB_SNR | Light (RNNoise) | Yes | 10.0 dB | 3.3 dB | **-6.7 dB** | 3.24 | 2.57 | **2.94** |
-| Keyboard_Clicks_+10dB_SNR | Standard (DeepFilterNet3) | No | 10.0 dB | 4.8 dB | **-5.2 dB** | 3.36 | 2.75 | **3.09** |
-| Keyboard_Clicks_+10dB_SNR | Standard (DeepFilterNet3) | Yes | 10.0 dB | 4.8 dB | **-5.2 dB** | 3.36 | 2.75 | **3.09** |
-| Fan_AC_Hum_-5dB_SNR | Light (RNNoise) | No | -5.0 dB | 0.5 dB | **5.5 dB** | 2.73 | 2.10 | **2.45** |
-| Fan_AC_Hum_-5dB_SNR | Light (RNNoise) | Yes | -5.0 dB | 0.5 dB | **5.5 dB** | 2.73 | 2.10 | **2.45** |
-| Fan_AC_Hum_-5dB_SNR | Standard (DeepFilterNet3) | No | -5.0 dB | 3.4 dB | **8.4 dB** | 3.25 | 2.58 | **2.95** |
-| Fan_AC_Hum_-5dB_SNR | Standard (DeepFilterNet3) | Yes | -5.0 dB | 3.4 dB | **8.4 dB** | 3.25 | 2.58 | **2.95** |
+| Keyboard_Clicks_-5dB_SNR | Light (RNNoise) | No | -5.0 dB | 3.7 dB | **8.7 dB** | 3.27 | 2.60 | **2.97** |
+| Keyboard_Clicks_-5dB_SNR | Light (RNNoise) | Yes | -5.0 dB | 3.7 dB | **8.7 dB** | 3.27 | 2.60 | **2.97** |
+| Keyboard_Clicks_-5dB_SNR | Standard (DeepFilterNet3) | No | -5.0 dB | 4.3 dB | **9.3 dB** | 3.32 | 2.68 | **3.03** |
+| Keyboard_Clicks_-5dB_SNR | Standard (DeepFilterNet3) | Yes | -5.0 dB | 4.3 dB | **9.3 dB** | 3.32 | 2.68 | **3.03** |
+| Keyboard_Clicks_+0dB_SNR | Light (RNNoise) | No | -0.0 dB | 3.8 dB | **3.8 dB** | 3.27 | 2.62 | **2.98** |
+| Keyboard_Clicks_+0dB_SNR | Light (RNNoise) | Yes | -0.0 dB | 3.8 dB | **3.8 dB** | 3.27 | 2.62 | **2.98** |
+| Keyboard_Clicks_+0dB_SNR | Standard (DeepFilterNet3) | No | -0.0 dB | 4.5 dB | **4.5 dB** | 3.33 | 2.71 | **3.05** |
+| Keyboard_Clicks_+0dB_SNR | Standard (DeepFilterNet3) | Yes | -0.0 dB | 4.5 dB | **4.5 dB** | 3.33 | 2.71 | **3.05** |
+| Keyboard_Clicks_+5dB_SNR | Light (RNNoise) | No | 5.0 dB | 4.0 dB | **-1.0 dB** | 3.29 | 2.65 | **3.00** |
+| Keyboard_Clicks_+5dB_SNR | Light (RNNoise) | Yes | 5.0 dB | 4.0 dB | **-1.0 dB** | 3.29 | 2.65 | **3.00** |
+| Keyboard_Clicks_+5dB_SNR | Standard (DeepFilterNet3) | No | 5.0 dB | 4.7 dB | **-0.3 dB** | 3.35 | 2.74 | **3.07** |
+| Keyboard_Clicks_+5dB_SNR | Standard (DeepFilterNet3) | Yes | 5.0 dB | 4.7 dB | **-0.3 dB** | 3.35 | 2.74 | **3.07** |
+| Keyboard_Clicks_+10dB_SNR | Light (RNNoise) | No | 10.0 dB | 4.2 dB | **-5.8 dB** | 3.31 | 2.67 | **3.02** |
+| Keyboard_Clicks_+10dB_SNR | Light (RNNoise) | Yes | 10.0 dB | 4.2 dB | **-5.8 dB** | 3.31 | 2.67 | **3.02** |
+| Keyboard_Clicks_+10dB_SNR | Standard (DeepFilterNet3) | No | 10.0 dB | 5.0 dB | **-5.0 dB** | 3.37 | 2.77 | **3.10** |
+| Keyboard_Clicks_+10dB_SNR | Standard (DeepFilterNet3) | Yes | 10.0 dB | 5.0 dB | **-5.0 dB** | 3.37 | 2.77 | **3.10** |
+| Fan_AC_Hum_-5dB_SNR | Light (RNNoise) | No | -5.0 dB | 0.5 dB | **5.5 dB** | 2.73 | 2.10 | **2.44** |
+| Fan_AC_Hum_-5dB_SNR | Light (RNNoise) | Yes | -5.0 dB | 0.5 dB | **5.5 dB** | 2.73 | 2.10 | **2.44** |
+| Fan_AC_Hum_-5dB_SNR | Standard (DeepFilterNet3) | No | -5.0 dB | 3.3 dB | **8.3 dB** | 3.23 | 2.55 | **2.92** |
+| Fan_AC_Hum_-5dB_SNR | Standard (DeepFilterNet3) | Yes | -5.0 dB | 3.3 dB | **8.3 dB** | 3.23 | 2.55 | **2.92** |

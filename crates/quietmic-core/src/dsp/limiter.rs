@@ -1,36 +1,36 @@
-/// Smooth Peak-Hold Broadcast Limiter with transparent safety ceiling.
-/// Tracks waveform peaks over a short peak-hold window (~2 ms) so gain reduction
+/// Smooth Peak-Hold Broadcast Limiter with C1-continuous soft-knee safety ceiling.
+/// Tracks waveform peaks over a 5.0 ms peak-hold window (240 samples at 48 kHz) so gain reduction
 /// stays rock-steady across entire vocal pitch cycles without zero-crossing pumping
-/// or harsh harmonic cracking, while strictly keeping output within [-1.0, 1.0].
+/// or harsh harmonic cracking, while strictly keeping output comfortably below 0 dBFS.
 #[derive(Debug, Clone)]
 pub struct SoftLimiter {
     threshold: f32,
-    knee_width: f32,
+    ceiling: f32,
     env_gain: f32,
     peak_hold_counter: usize,
 }
 
 impl SoftLimiter {
-    /// Peak hold duration in samples (96 samples = 2.0 ms at 48 kHz > full low pitch half-cycle).
-    const PEAK_HOLD_SAMPLES: usize = 96;
+    /// Peak hold duration in samples (240 samples = 5.0 ms at 48 kHz > low vocal pitch half-cycle).
+    const PEAK_HOLD_SAMPLES: usize = 240;
 
     /// Creates a SoftLimiter with the specified ceiling threshold.
     ///
     /// # Arguments
-    /// * `threshold` - Linear threshold above which smooth limiting engages (typically 0.89 = -1.0 dBFS).
+    /// * `threshold` - Linear threshold above which smooth limiting engages (default 0.78 = -2.16 dBFS).
     pub fn new(threshold: f32) -> Self {
-        let threshold = threshold.clamp(0.5, 0.98);
+        let threshold = threshold.clamp(0.45, 0.92);
         Self {
             threshold,
-            knee_width: 1.0 - threshold,
+            ceiling: (threshold + 0.11).min(0.95),
             env_gain: 1.0,
             peak_hold_counter: 0,
         }
     }
 
-    /// Standard limiter configuration with -1.0 dBFS threshold (0.89 linear).
+    /// Broadcast limiter configuration with -1.6 dBFS threshold (0.83 linear, <= 0.94 hard asymptote).
     pub fn default_preset() -> Self {
-        Self::new(0.89)
+        Self::new(0.83)
     }
 
     /// Resets envelope state cleanly.
@@ -39,21 +39,18 @@ impl SoftLimiter {
         self.peak_hold_counter = 0;
     }
 
-    /// Processes a single sample through the soft saturation safety curve.
-    /// Zero allocations, SIMD branch friendly.
+    /// Processes a single sample through a C1-continuous rational soft-knee curve
+    /// (slope = 1.0 at `threshold`, strictly bounded asymptotically below `ceiling`).
     #[inline(always)]
     pub fn limit_sample(&self, x: f32) -> f32 {
         let abs_x = x.abs();
         if abs_x <= self.threshold {
             x
-        } else if abs_x >= 1.0 + self.knee_width {
-            // Asymptotic ceiling at 1.0
-            x.signum() * (1.0 - 1.0e-5)
         } else {
-            // Cubic Hermite polynomial transition from threshold to 1.0
-            let t = (abs_x - self.threshold) / (1.0 + self.knee_width - self.threshold);
-            let compressed = self.threshold + self.knee_width * (3.0 * t * t - 2.0 * t * t * t);
-            x.signum() * compressed.min(0.9999)
+            let excess = abs_x - self.threshold;
+            let margin = self.ceiling - self.threshold;
+            let compressed = self.threshold + margin * (excess / (excess + margin));
+            x.signum() * compressed
         }
     }
 
@@ -64,27 +61,22 @@ impl SoftLimiter {
         for sample in buffer.iter_mut() {
             let abs_s = sample.abs();
             if abs_s * self.env_gain > self.threshold {
-                let desired = (self.threshold / abs_s.max(1e-6)).clamp(0.05, 1.0);
+                let desired = (self.threshold / abs_s.max(1e-6)).clamp(0.04, 1.0);
                 // Smooth fast downward reduction without single-sample step discontinuities
                 if desired < self.env_gain {
-                    self.env_gain += 0.18 * (desired - self.env_gain);
+                    self.env_gain += 0.42 * (desired - self.env_gain);
                 }
                 self.peak_hold_counter = Self::PEAK_HOLD_SAMPLES;
             } else if self.peak_hold_counter > 0 {
-                // Hold steady attenuation across vocal pitch periods (prevents harmonic intermodulation crackle!)
+                // Hold steady attenuation across vocal pitch periods (prevents harmonic intermodulation crackle)
                 self.peak_hold_counter -= 1;
             } else {
-                // Ultra-smooth recovery back toward unity over ~25 ms
-                self.env_gain += 0.0008 * (1.0 - self.env_gain);
+                // Ultra-smooth recovery back toward unity over ~35 ms
+                self.env_gain += 0.0006 * (1.0 - self.env_gain);
             }
 
             let scaled = *sample * self.env_gain;
-            // Only engage soft polynomial ceiling on extreme transient overshoots near +/-1.0
-            *sample = if scaled.abs() > 0.96 {
-                self.limit_sample(scaled)
-            } else {
-                scaled
-            };
+            *sample = self.limit_sample(scaled);
         }
     }
 }

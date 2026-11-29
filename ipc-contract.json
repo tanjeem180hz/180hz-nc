@@ -257,7 +257,7 @@
     },
     "aec_enabled": {
       "type": "bool",
-      "default": true
+      "default": false
     },
     "speaker_denoise": {
       "type": "bool",
