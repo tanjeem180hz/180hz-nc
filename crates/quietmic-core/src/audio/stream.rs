@@ -627,7 +627,8 @@ impl AudioStreamController {
                 let mut ref_drain_buf = Vec::with_capacity(AudioPipeline::FRAME_SAMPLES * 4);
                 let mut ref_resampled = Vec::with_capacity(AudioPipeline::FRAME_SAMPLES * 4);
                 let ref_sr = worker_metrics.aec_ref_sample_rate.load(Ordering::Relaxed).max(8000);
-                let mut ref_resampler = AudioResampler::new(ref_sr, AudioPipeline::INTERNAL_RATE, AudioPipeline::FRAME_SAMPLES).ok();
+                let ref_chunk_samples = ((ref_sr as usize) / 100).max(1);
+                let mut ref_resampler = AudioResampler::new(ref_sr, AudioPipeline::INTERNAL_RATE, ref_chunk_samples).ok();
 
                 while is_running_worker.load(Ordering::Relaxed) {
                     // Sync real-time controls to pipeline lock-free
@@ -668,6 +669,16 @@ impl AudioStreamController {
 
                     // Drain AEC reference samples with continuous sample clock:
                     if let Some(ref mut r_cons) = ref_cons {
+                        // Trim excess WASAPI loopback burst backlog (> 30 ms) so ref stays phase-locked with mic
+                        let r_avail = r_cons.occupied_len();
+                        let max_live_ref = ref_chunk_samples * 3;
+                        if r_avail > max_live_ref {
+                            let drop_cnt = r_avail - ref_chunk_samples * 2;
+                            for _ in 0..drop_cnt {
+                                let _ = r_cons.try_pop();
+                            }
+                        }
+
                         ref_drain_buf.clear();
                         let mut ref_peak = 0.0f32;
                         while let Some(s) = r_cons.try_pop() {
@@ -683,16 +694,22 @@ impl AudioStreamController {
 
                         if aec_en {
                             if !ref_drain_buf.is_empty() {
-                                let feed_slice = if let Some(ref mut rs) = ref_resampler {
-                                    if rs.process(&ref_drain_buf, &mut ref_resampled).is_ok() && !ref_resampled.is_empty() {
-                                        &ref_resampled[..]
-                                    } else {
-                                        &ref_drain_buf[..]
+                                let resampled_ok = if let Some(ref mut rs) = ref_resampler {
+                                    match rs.process(&ref_drain_buf, &mut ref_resampled) {
+                                        Ok(()) => {
+                                            if !ref_resampled.is_empty() {
+                                                worker_pipeline.feed_aec_reference(&ref_resampled);
+                                            }
+                                            true
+                                        }
+                                        Err(_) => false,
                                     }
                                 } else {
-                                    &ref_drain_buf[..]
+                                    false
                                 };
-                                worker_pipeline.feed_aec_reference(feed_slice);
+                                if !resampled_ok {
+                                    worker_pipeline.feed_aec_reference(&ref_drain_buf);
+                                }
                             }
 
                             let ref_db = if ref_peak > 1e-5 { 20.0 * ref_peak.log10() } else { -100.0 };

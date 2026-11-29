@@ -471,6 +471,7 @@ impl AudioPipeline {
 
         // Step 3: AEC (subtract room loudspeaker echo if enabled)
         self.aec.process_mic_frame(&mut self.wet_buffer);
+        let aec_far_end_only = self.aec.is_far_end_only();
 
         // Step 3b: Dedicated Transient & Click Suppression (mechanical keyboards, mouse clicks)
         self.transient.process_frame(&mut self.wet_buffer);
@@ -521,6 +522,7 @@ impl AudioPipeline {
                 (res, e.speech_confidence())
             }
             ActiveEngine::MaxQuality(e) => {
+                e.set_far_end_echo_only(aec_far_end_only);
                 let res = e.process_frame(&self.wet_buffer, &mut self.cleaned_buffer);
                 if res.is_ok() {
                     self.wet_buffer.copy_from_slice(&self.cleaned_buffer);
@@ -571,7 +573,11 @@ impl AudioPipeline {
         } else {
             self.speech_onset_frames = 0;
         }
-        let is_active = if self.strength >= 0.90 {
+        let is_active = if aec_far_end_only && self.strength >= 0.70 {
+            // AEC confirmed active speaker echo with NO double-talk: prevent leftover nonlinear speaker
+            // harmonics from opening the Discord mic gate unless strong sustained near-end speech occurs.
+            self.speech_onset_frames >= 2 && engine_speech_conf >= 0.78 && post_rms >= 0.04
+        } else if self.strength >= 0.90 {
             if self.auto_sensitivity.is_enabled() && !self.auto_sensitivity.is_speech_active() {
                 // Reject isolated 1-frame single noise spikes unless sustained (>= 2 frames) neural speech is confirmed
                 self.speech_onset_frames >= 2 && engine_speech_conf >= 0.55
@@ -584,8 +590,8 @@ impl AudioPipeline {
             post_energy_active || engine_speech_conf >= 0.45
         };
 
-        if !is_active && self.strength >= 0.85 {
-            // Smooth ~7.5 ms fade-to-zero eliminates all residual background noise & clicks in pauses
+        if !is_active && (self.strength >= 0.85 || (aec_far_end_only && self.strength >= 0.70)) {
+            // Smooth ~7.5 ms fade-to-zero eliminates all residual background noise & speaker echo in pauses
             for s in self.wet_buffer.iter_mut() {
                 self.post_gate_gain *= 0.975;
                 if self.post_gate_gain < 1e-4 {

@@ -141,3 +141,115 @@ fn test_discord_screen_share_scenario_headphones_vs_speakers() {
         assert!(!report.plain_explanation.is_empty());
     }
 }
+
+#[test]
+fn test_discord_krisp_plus_aec3_room_and_double_talk() {
+    println!("\n=======================================================");
+    println!(">>> RUNNING DISCORD KRISP + AEC3 COMBINED E2E TEST <<<");
+    println!("=======================================================");
+
+    const FRAME_SIZE: usize = 480;
+    const TOTAL_SECONDS: usize = 4;
+    const NUM_FRAMES: usize = TOTAL_SECONDS * 100;
+    const TOTAL_SAMPLES: usize = NUM_FRAMES * FRAME_SIZE;
+
+    // 1. Far-end Discord friends talking via loudspeakers (phase-continuous speech harmonics)
+    let mut far_end = vec![0.0f32; TOTAL_SAMPLES];
+    let mut far_phi = 0.0f32;
+    for i in 0..TOTAL_SAMPLES {
+        let t = i as f32 / 48000.0;
+        let f0 = 155.0 + 12.0 * (2.0 * PI * 1.8 * t).sin();
+        far_phi += 2.0 * PI * f0 / 48000.0;
+        let env = 0.55 + 0.45 * (2.0 * PI * 2.8 * t).sin();
+        let mut v = 0.0f32;
+        for h in 1..=8 {
+            v += (0.30 / (h as f32).sqrt()) * (h as f32 * far_phi).sin();
+        }
+        far_end[i] = v * env * 0.35;
+    }
+
+    // 2. Near-end user speaking from 2.8s to 3.8s (phase-continuous 12-harmonic vocal speech)
+    let mut near_end = vec![0.0f32; TOTAL_SAMPLES];
+    let mut near_phi = 0.0f32;
+    for i in (280 * FRAME_SIZE)..(380 * FRAME_SIZE) {
+        let t = i as f32 / 48000.0;
+        let f0 = 135.0 + 8.0 * (2.0 * PI * 1.5 * t).sin();
+        near_phi += 2.0 * PI * f0 / 48000.0;
+        let env = 0.65 + 0.35 * (2.0 * PI * 3.0 * t).sin();
+        let mut v = 0.0f32;
+        for h in 1..=12 {
+            v += (0.25 / (h as f32).sqrt()) * (h as f32 * near_phi).sin();
+        }
+        near_end[i] = v * env * 0.40;
+    }
+
+    // 3. Physical microphone signal: 35 ms delay + 60 ms multi-reflection room reverb + slight speaker nonlinearity
+    let bulk_delay = 1680usize; // 35 ms
+    let taps = [(0usize, 0.36f32), (288, 0.18), (960, 0.11), (2160, 0.06), (2880, 0.04)];
+    let mut mic_signal = vec![0.0f32; TOTAL_SAMPLES];
+    let mut rng = 0x5151_2026_u32;
+    for i in 0..TOTAL_SAMPLES {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((rng as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.0025; // -52 dBFS room fan
+        let mut echo = 0.0f32;
+        if i >= bulk_delay {
+            for &(off, gain) in &taps {
+                if i >= bulk_delay + off {
+                    echo += far_end[i - bulk_delay - off] * gain;
+                }
+            }
+            // Add realistic 5% nonlinear second/third-order speaker harmonic distortion
+            echo += echo * echo * 0.12 + echo.powi(3) * 0.18;
+        }
+        mic_signal[i] = echo + near_end[i] + noise;
+    }
+
+    let mut pipeline = AudioPipeline::new(48000, 48000).expect("failed to init pipeline");
+    pipeline.set_mode(EngineMode::MaxQuality);
+    pipeline.set_strength(1.0);
+    pipeline.set_aec_enabled(true);
+    pipeline.set_auto_sensitivity(true);
+
+    let mut out_signal = Vec::with_capacity(TOTAL_SAMPLES);
+    for f in 0..NUM_FRAMES {
+        let start = f * FRAME_SIZE;
+        let end = start + FRAME_SIZE;
+        pipeline.feed_aec_reference(&far_end[start..end]);
+        let mut out = Vec::with_capacity(FRAME_SIZE);
+        let _ = pipeline.process_frame_internal(&mic_signal[start..end], &mut out, 0);
+        out_signal.extend_from_slice(&out);
+    }
+
+    // Eval 1: Far-end-only Discord speaker echo leakage (1.6s to 2.7s)
+    let far_range = (160 * FRAME_SIZE)..(270 * FRAME_SIZE);
+    let leak_rms = (out_signal[far_range.clone()].iter().map(|x| x * x).sum::<f32>()
+        / far_range.len() as f32)
+        .sqrt();
+    let leak_dbfs = 20.0 * leak_rms.max(1e-7).log10();
+
+    // Eval 2: Near-end double-talk voice transmission (3.0s to 3.7s)
+    let dt_range = (300 * FRAME_SIZE)..(370 * FRAME_SIZE);
+    let expected_user_rms = (near_end[dt_range.clone()].iter().map(|x| x * x).sum::<f32>()
+        / dt_range.len() as f32)
+        .sqrt();
+    let actual_dt_rms = (out_signal[dt_range.clone()].iter().map(|x| x * x).sum::<f32>()
+        / dt_range.len() as f32)
+        .sqrt();
+    let dt_delta_db = (20.0 * (actual_dt_rms / expected_user_rms.max(1e-6)).log10()).abs();
+
+    println!(
+        "Discord Krisp+AEC3: Far-End Leakage = {:.2} dBFS (spec <= -55.0 dBFS), Double-Talk Delta = {:.2} dB (spec < 3.0 dB)",
+        leak_dbfs, dt_delta_db
+    );
+
+    assert!(
+        leak_dbfs <= -55.0,
+        "Speaker echo leaked into Discord MaxQuality pipeline: {:.2} dBFS",
+        leak_dbfs
+    );
+    assert!(
+        dt_delta_db < 3.0,
+        "User double-talk voice attenuated/distorted in Discord pipeline: {:.2} dB",
+        dt_delta_db
+    );
+}

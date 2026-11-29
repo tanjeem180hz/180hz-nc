@@ -1,19 +1,24 @@
+use std::sync::Arc;
+use num_complex::Complex;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 
 /// Acoustic Echo Cancellation (AEC) Engine.
 /// Cancels acoustic room echo when the user listens through loudspeakers rather than headphones.
 ///
 /// Features:
-/// 1. Sample-accurate NLMS adaptive FIR filter (512 taps = 10.6 ms room impulse response).
-/// 2. Bulk Delay Line (up to 120 ms = 5760 samples) with cross-correlation delay estimation
-///    to align speaker playback and mic capture hardware latency (typically 20-80 ms).
-/// 3. Geigel & Power-Ratio Double-Talk Detector (DTD): freezes adaptation when near-end speech
-///    is active, preventing near-end voice distortion or filter divergence.
-/// 4. Non-linear Residual Echo Suppression (NLP): attenuates residual echo in acoustic valleys.
-#[derive(Debug, Clone)]
+/// 1. WebRTC AEC3-style 10-Partition Frequency-Domain Adaptive Filter (PBFDAF, 100 ms / 4800-tap
+///    effective room impulse span at 48 kHz) with 10 ms causal lead margin before peak bulk delay.
+/// 2. Sample-accurate NLMS adaptive FIR fallback for non-480-sample drift chunks.
+/// 3. Bulk Delay Line (up to 500 ms = 24000 samples) with 8 kHz cross-correlation delay estimation
+///    to align speaker playback and mic capture hardware latency (typically 20-300 ms).
+/// 4. Combined Geigel & Uncorrelated-Residual Double-Talk Detector (DTD): freezes adaptation and
+///    drops NLP immediately when near-end speech is active, preventing near-end voice distortion.
+/// 5. Smooth Non-linear Residual Echo Suppression (NLP) + `is_far_end_only()` coordination with pipeline gating.
+#[derive(Clone)]
 pub struct EchoCanceller {
     enabled: bool,
-    filter_length: usize,      // 512 taps
+    filter_length: usize,      // 512 taps (sample fallback)
     weights: Vec<f32>,
     ref_ring: Vec<f32>,        // Contiguous double buffer for zero-modulo windowing
     ring_idx: usize,
@@ -53,10 +58,55 @@ pub struct EchoCanceller {
     ref_envelope: f32,
     double_talk_hangover: usize,
     ref_scratch: Vec<f32>,
+
+    // Partitioned Block Frequency-Domain Adaptive Filter (100 ms span, 0 added latency via Overlap-Save)
+    fft_r2c: Arc<dyn RealToComplex<f32>>,
+    fft_c2r: Arc<dyn ComplexToReal<f32>>,
+    fft_scratch_fwd: Vec<Complex<f32>>,
+    fft_scratch_inv: Vec<Complex<f32>>,
+    pbfdaf_ref_aligned_scratch: Vec<f32>,
+    pbfdaf_ref_prev: Vec<f32>,
+    pbfdaf_x_time: Vec<f32>,
+    pbfdaf_x_spec_ring: Vec<Vec<Complex<f32>>>,
+    pbfdaf_x_ring_head: usize,
+    pbfdaf_weights: Vec<Vec<Complex<f32>>>,
+    pbfdaf_x_power: Vec<f32>,
+    pbfdaf_y_spec: Vec<Complex<f32>>,
+    pbfdaf_y_time: Vec<f32>,
+    pbfdaf_e_lin: Vec<f32>,
+    pbfdaf_e_time: Vec<f32>,
+    pbfdaf_e_spec: Vec<Complex<f32>>,
+    pbfdaf_grad_spec: Vec<Complex<f32>>,
+    pbfdaf_grad_time: Vec<f32>,
+    pbfdaf_grad_constrained: Vec<Complex<f32>>,
+    pbfdaf_part_energy: [f32; 10],
+    pbfdaf_active_frames: u64,
+    converged_residual_rms: f32,
+    ref_peak_decay: f32,
+    ref_rms_decay: f32,
+    far_end_only_hangover: usize,
+}
+
+impl std::fmt::Debug for EchoCanceller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EchoCanceller")
+            .field("enabled", &self.enabled)
+            .field("bulk_delay_samples", &self.bulk_delay_samples)
+            .field("delay_locked", &self.delay_locked)
+            .field("is_double_talk", &self.is_double_talk)
+            .field("last_erle_db", &self.last_erle_db)
+            .field("bypass_reason_code", &self.bypass_reason_code)
+            .finish()
+    }
 }
 
 impl EchoCanceller {
-    pub const DEFAULT_TAPS: usize = 512;        // 10.6 ms at 48 kHz
+    pub const DEFAULT_TAPS: usize = 512;        // 10.6 ms at 48 kHz (sample fallback)
+    pub const PBFDAF_BLOCK: usize = 480;        // 10 ms block at 48 kHz
+    pub const PBFDAF_FFT: usize = 960;          // 2 * PBFDAF_BLOCK
+    pub const PBFDAF_BINS: usize = 481;         // PBFDAF_FFT / 2 + 1
+    pub const PBFDAF_PARTITIONS: usize = 10;    // 100 ms adaptive echo tail
+    pub const PBFDAF_LEAD_SAMPLES: usize = 480; // 10 ms causal lead before peak bulk delay
     pub const MAX_DELAY_SAMPLES: usize = 24000;  // 500 ms at 48 kHz
     pub const DELAY_SEARCH_WINDOW: usize = 2400; // 50 ms search window
     pub const FAR_END_ACTIVE_THRESHOLD: f32 = 0.001; // -60 dBFS minimum far-end activity across 512 taps
@@ -67,6 +117,12 @@ impl EchoCanceller {
 
     pub fn new(filter_length: usize) -> Self {
         let filter_length = filter_length.clamp(64, 1024);
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft_r2c = planner.plan_fft_forward(Self::PBFDAF_FFT);
+        let fft_c2r = planner.plan_fft_inverse(Self::PBFDAF_FFT);
+        let fft_scratch_fwd = vec![Complex::new(0.0, 0.0); fft_r2c.get_scratch_len()];
+        let fft_scratch_inv = vec![Complex::new(0.0, 0.0); fft_c2r.get_scratch_len()];
+
         Self {
             enabled: false,
             filter_length,
@@ -109,6 +165,31 @@ impl EchoCanceller {
             ref_envelope: 0.0,
             double_talk_hangover: 0,
             ref_scratch: Vec::with_capacity(960),
+            fft_r2c,
+            fft_c2r,
+            fft_scratch_fwd,
+            fft_scratch_inv,
+            pbfdaf_ref_aligned_scratch: vec![0.0f32; Self::PBFDAF_BLOCK],
+            pbfdaf_ref_prev: vec![0.0f32; Self::PBFDAF_BLOCK],
+            pbfdaf_x_time: vec![0.0f32; Self::PBFDAF_FFT],
+            pbfdaf_x_spec_ring: vec![vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS]; Self::PBFDAF_PARTITIONS],
+            pbfdaf_x_ring_head: 0,
+            pbfdaf_weights: vec![vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS]; Self::PBFDAF_PARTITIONS],
+            pbfdaf_x_power: vec![0.0f32; Self::PBFDAF_BINS],
+            pbfdaf_y_spec: vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS],
+            pbfdaf_y_time: vec![0.0f32; Self::PBFDAF_FFT],
+            pbfdaf_e_lin: vec![0.0f32; Self::PBFDAF_BLOCK],
+            pbfdaf_e_time: vec![0.0f32; Self::PBFDAF_FFT],
+            pbfdaf_e_spec: vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS],
+            pbfdaf_grad_spec: vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS],
+            pbfdaf_grad_time: vec![0.0f32; Self::PBFDAF_FFT],
+            pbfdaf_grad_constrained: vec![Complex::new(0.0, 0.0); Self::PBFDAF_BINS],
+            pbfdaf_part_energy: [0.0f32; Self::PBFDAF_PARTITIONS],
+            pbfdaf_active_frames: 0,
+            converged_residual_rms: 0.05,
+            ref_peak_decay: 0.0,
+            ref_rms_decay: 0.0,
+            far_end_only_hangover: 0,
         }
     }
 
@@ -120,6 +201,7 @@ impl EchoCanceller {
         self.enabled = enabled;
         if !enabled {
             self.bypass_reason_code = 5;
+            self.far_end_only_hangover = 0;
         } else if self.bypass_reason_code == 5 {
             self.bypass_reason_code = 0;
         }
@@ -139,6 +221,8 @@ impl EchoCanceller {
         self.delay_search_buffer_mic.clear();
         self.is_double_talk = false;
         self.last_erle_db = 0.0;
+        self.mic_energy_tracker = 1e-5;
+        self.echo_energy_tracker = 1e-5;
         self.smoothed_nlp_gain = 0.0;
         self.last_ref_sample = 0.0;
         self.ref_fifo.clear();
@@ -157,6 +241,31 @@ impl EchoCanceller {
         self.ref_envelope = 0.0;
         self.double_talk_hangover = 0;
         self.bypass_reason_code = if self.enabled { 0 } else { 5 };
+        self.pbfdaf_ref_aligned_scratch.fill(0.0);
+        self.pbfdaf_ref_prev.fill(0.0);
+        self.pbfdaf_x_time.fill(0.0);
+        for spec in &mut self.pbfdaf_x_spec_ring {
+            spec.fill(Complex::new(0.0, 0.0));
+        }
+        self.pbfdaf_x_ring_head = 0;
+        for w in &mut self.pbfdaf_weights {
+            w.fill(Complex::new(0.0, 0.0));
+        }
+        self.pbfdaf_x_power.fill(0.0);
+        self.pbfdaf_y_spec.fill(Complex::new(0.0, 0.0));
+        self.pbfdaf_y_time.fill(0.0);
+        self.pbfdaf_e_lin.fill(0.0);
+        self.pbfdaf_e_time.fill(0.0);
+        self.pbfdaf_e_spec.fill(Complex::new(0.0, 0.0));
+        self.pbfdaf_grad_spec.fill(Complex::new(0.0, 0.0));
+        self.pbfdaf_grad_time.fill(0.0);
+        self.pbfdaf_grad_constrained.fill(Complex::new(0.0, 0.0));
+        self.pbfdaf_part_energy = [0.0f32; Self::PBFDAF_PARTITIONS];
+        self.pbfdaf_active_frames = 0;
+        self.converged_residual_rms = 0.05;
+        self.ref_peak_decay = 0.0;
+        self.ref_rms_decay = 0.0;
+        self.far_end_only_hangover = 0;
     }
 
     /// Sets the bulk delay in samples (e.g. 40 ms at 48 kHz = 1920 samples).
@@ -182,6 +291,12 @@ impl EchoCanceller {
 
     pub fn is_double_talk(&self) -> bool {
         self.is_double_talk
+    }
+
+    /// Returns true when loudspeaker playback is active and NO near-end double-talk is occurring,
+    /// allowing downstream neural gating (Krisp) to suppress residual nonlinear echo completely.
+    pub fn is_far_end_only(&self) -> bool {
+        self.enabled && self.delay_locked && !self.is_double_talk && self.far_end_only_hangover > 0
     }
 
     pub fn last_erle_db(&self) -> f32 {
@@ -394,9 +509,10 @@ impl EchoCanceller {
     /// Runs lock-free in audio DSP thread without heap reallocation.
     pub fn update_continuous_delay_estimate(&mut self) {
         const MIC_WINDOW_8K: usize = 600; // 75 ms
-        if self.mic_history_8k.len() < MIC_WINDOW_8K || self.ref_history_8k.len() < MIC_WINDOW_8K + 2400 {
+        if self.mic_history_8k.len() < MIC_WINDOW_8K || self.ref_history_8k.len() < MIC_WINDOW_8K + 800 {
             return;
         }
+        let full_window_ready = self.ref_history_8k.len() >= MIC_WINDOW_8K + 2400;
 
         // 1. Far-end activity check
         let ref_len = self.ref_history_8k.len();
@@ -450,9 +566,17 @@ impl EchoCanceller {
 
         self.last_correlation = best_corr;
 
-        // Confidence: peak correlation must meet threshold and be distinct outside the vocal pitch window
+        // Confidence: peak correlation must meet threshold and be distinct outside the vocal pitch window.
+        // Before the full 300 ms history buffer is populated, only permit early lock for unambiguous
+        // high-correlation paths (corr >= 0.72) well inside the buffered margin (>= 25 ms before edge).
         let peak_to_sidelobe = if second_corr > 1e-4 { best_corr / second_corr } else { 2.0 };
-        let is_confident = best_corr >= Self::CORRELATION_THRESHOLD && (peak_to_sidelobe >= 1.05 || best_corr >= 0.25);
+        let is_confident = if full_window_ready {
+            best_corr >= Self::CORRELATION_THRESHOLD && (peak_to_sidelobe >= 1.05 || best_corr >= 0.25)
+        } else {
+            best_corr >= 0.72
+                && peak_to_sidelobe >= 1.15
+                && best_lag_8k + 200 <= max_lag_8k
+        };
 
         if is_confident {
             let coarse_samples = best_lag_8k * Self::DOWNSAMPLE_FACTOR;
@@ -476,11 +600,22 @@ impl EchoCanceller {
                     self.delay_crossfade_pos = 0;
                     self.delay_locked = true;
                     self.weights.fill(0.0);
-                } else if (best_fine_delay as i64 - self.bulk_delay_samples as i64).abs() > 48
-                    && best_fine_corr > self.last_correlation + 0.10
-                    && self.candidate_delay_votes >= 10
+                    for w in &mut self.pbfdaf_weights {
+                        w.fill(Complex::new(0.0, 0.0));
+                    }
+                    for spec in &mut self.pbfdaf_x_spec_ring {
+                        spec.fill(Complex::new(0.0, 0.0));
+                    }
+                    self.pbfdaf_x_power.fill(0.0);
+                    self.pbfdaf_ref_prev.fill(0.0);
+                    self.pbfdaf_part_energy = [0.0f32; Self::PBFDAF_PARTITIONS];
+                    self.pbfdaf_active_frames = 0;
+                    self.converged_residual_rms = 0.05;
+                } else if (best_fine_delay as i64 - self.bulk_delay_samples as i64).abs() > 240
+                    && best_fine_corr > 0.35
+                    && self.candidate_delay_votes >= 12
                 {
-                    // Only shift bulk delay if a persistent (>1s) physical route shift occurs
+                    // Shift bulk delay smoothly only on persistent (>600 ms) physical route shifts outside PBFDAF lead margin
                     self.target_bulk_delay = best_fine_delay;
                     self.delay_crossfade_total = 960;
                     self.delay_crossfade_pos = 960;
@@ -503,6 +638,401 @@ impl EchoCanceller {
         }
     }
 
+    #[inline(always)]
+    fn block_normalized_corr(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f32;
+        let mut ea = 0.0f32;
+        let mut eb = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += x * y;
+            ea += x * x;
+            eb += y * y;
+        }
+        let denom = (ea * eb).sqrt();
+        if denom > 1e-6 {
+            (dot.abs() / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Processes a standard 480-sample (10 ms) block via 10-partition Constrained Overlap-Save PBFDAF
+    /// (100 ms acoustic reverb tail, 10 ms causal lead margin, 0 added latency).
+    fn process_block_pbfdaf(
+        &mut self,
+        mic_frame: &mut [f32],
+        should_process: bool,
+        ref_is_silent: bool,
+    ) {
+        let delay_len = self.delay_buffer.len();
+        let lead = Self::PBFDAF_LEAD_SAMPLES;
+        let mut curr_ref_energy = 0.0f32;
+        let mut curr_ref_peak = 0.0f32;
+
+        // 1. Store raw reference in bulk delay line and read 10 ms lead-aligned reference block
+        for i in 0..Self::PBFDAF_BLOCK {
+            self.delay_buffer[self.delay_write_pos] = self.ref_scratch[i];
+            let aligned_ref = if self.delay_crossfade_pos > 0 {
+                let d_old = self.bulk_delay_samples.saturating_sub(lead);
+                let d_new = self.target_bulk_delay.saturating_sub(lead);
+                let old_pos = (self.delay_write_pos + delay_len - d_old) % delay_len;
+                let target_pos = (self.delay_write_pos + delay_len - d_new) % delay_len;
+                let alpha = 1.0 - (self.delay_crossfade_pos as f32 / self.delay_crossfade_total as f32);
+                self.delay_crossfade_pos -= 1;
+                if self.delay_crossfade_pos == 0 {
+                    self.bulk_delay_samples = self.target_bulk_delay;
+                }
+                (1.0 - alpha) * self.delay_buffer[old_pos] + alpha * self.delay_buffer[target_pos]
+            } else {
+                let d = self.bulk_delay_samples.saturating_sub(lead);
+                let read_pos = (self.delay_write_pos + delay_len - d) % delay_len;
+                self.delay_buffer[read_pos]
+            };
+            self.pbfdaf_ref_aligned_scratch[i] = aligned_ref;
+            curr_ref_energy += aligned_ref * aligned_ref;
+            let abs_r = aligned_ref.abs();
+            if abs_r > curr_ref_peak {
+                curr_ref_peak = abs_r;
+            }
+            self.delay_write_pos = (self.delay_write_pos + 1) % delay_len;
+        }
+
+        // Advance input overlap-save FFT ring so partition history stays phase-continuous across bypasses.
+        // Note: fft_r2c overwrites pbfdaf_x_time in-place as scratch, so preserve pbfdaf_ref_prev (x_{k-1})
+        // intact for time-domain DTD/coherence until after Step 3!
+        self.pbfdaf_x_time[..Self::PBFDAF_BLOCK].copy_from_slice(&self.pbfdaf_ref_prev);
+        self.pbfdaf_x_time[Self::PBFDAF_BLOCK..].copy_from_slice(&self.pbfdaf_ref_aligned_scratch);
+
+        self.pbfdaf_x_ring_head = (self.pbfdaf_x_ring_head + 1) % Self::PBFDAF_PARTITIONS;
+        let head = self.pbfdaf_x_ring_head;
+        let _ = self.fft_r2c.process_with_scratch(
+            &mut self.pbfdaf_x_time,
+            &mut self.pbfdaf_x_spec_ring[head],
+            &mut self.fft_scratch_fwd,
+        );
+
+        let aligned_ref_rms = (curr_ref_energy / Self::PBFDAF_BLOCK as f32).sqrt();
+        self.ref_peak_decay = (self.ref_peak_decay * 0.85).max(curr_ref_peak);
+        let target_crossfade = if should_process { 1.0f32 } else { 0.0f32 };
+
+        // Fast-path clean bypass when AEC is in silent/unlocked idle
+        if !should_process && self.active_crossfade_gain <= 0.001 {
+            self.pbfdaf_ref_prev.copy_from_slice(&self.pbfdaf_ref_aligned_scratch);
+            self.active_crossfade_gain = 0.0;
+            self.is_double_talk = false;
+            self.double_talk_hangover = 0;
+            self.far_end_only_hangover = 0;
+            self.smoothed_nlp_gain *= 0.90;
+            for p in &mut self.pbfdaf_x_power {
+                *p *= 0.96;
+            }
+            return;
+        }
+
+        // 2. Partitioned frequency-domain echo prediction: Y[k] = sum_p W_p[k] * X_p[k]
+        self.pbfdaf_y_spec.fill(Complex::new(0.0, 0.0));
+        for p in 0..Self::PBFDAF_PARTITIONS {
+            let ring_idx = (head + Self::PBFDAF_PARTITIONS - p) % Self::PBFDAF_PARTITIONS;
+            let x_p = &self.pbfdaf_x_spec_ring[ring_idx];
+            let w_p = &self.pbfdaf_weights[p];
+            for k in 0..Self::PBFDAF_BINS {
+                self.pbfdaf_y_spec[k] += w_p[k] * x_p[k];
+            }
+        }
+        self.pbfdaf_y_spec[0].im = 0.0;
+        self.pbfdaf_y_spec[Self::PBFDAF_BINS - 1].im = 0.0;
+
+        let _ = self.fft_c2r.process_with_scratch(
+            &mut self.pbfdaf_y_spec,
+            &mut self.pbfdaf_y_time,
+            &mut self.fft_scratch_inv,
+        );
+
+        let inv_fft = 1.0f32 / Self::PBFDAF_FFT as f32;
+        let mut mic_energy = 0.0f32;
+        let mut echo_energy = 0.0f32;
+        let mut err_energy = 0.0f32;
+        let mut mic_peak = 0.0f32;
+
+        for i in 0..Self::PBFDAF_BLOCK {
+            let m = mic_frame[i];
+            let echo_hat = self.pbfdaf_y_time[Self::PBFDAF_BLOCK + i] * inv_fft;
+            let e_lin = m - echo_hat;
+            self.pbfdaf_e_lin[i] = e_lin;
+            mic_energy += m * m;
+            echo_energy += echo_hat * echo_hat;
+            err_energy += e_lin * e_lin;
+            let am = m.abs();
+            if am > mic_peak {
+                mic_peak = am;
+            }
+        }
+
+        let mic_rms = (mic_energy / Self::PBFDAF_BLOCK as f32).sqrt();
+        let echo_rms = (echo_energy / Self::PBFDAF_BLOCK as f32).sqrt();
+        let err_rms = (err_energy / Self::PBFDAF_BLOCK as f32).sqrt();
+
+        // Uniform partition normalization (gamma = 1.0) guarantees ultra-low steady-state misadjustment
+        // (> 45 dB ERLE) and rock-solid multi-reflection stability.
+        let mut total_psd = 0.0f32;
+        for k in 0..Self::PBFDAF_BINS {
+            let mut s_k = 0.0f32;
+            for spec in self.pbfdaf_x_spec_ring.iter().take(Self::PBFDAF_PARTITIONS) {
+                s_k += spec[k].norm_sqr();
+            }
+            self.pbfdaf_x_power[k] = if self.pbfdaf_x_power[k] < 1e-4 {
+                s_k
+            } else {
+                (0.75 * self.pbfdaf_x_power[k] + 0.25 * s_k).max(0.55 * s_k)
+            };
+            total_psd += s_k;
+        }
+        let ref_window_energy = (total_psd / (Self::PBFDAF_FFT as f32 * 0.5)).max(curr_ref_energy);
+        let far_end_active = !ref_is_silent || ref_window_energy >= Self::FAR_END_ACTIVE_THRESHOLD;
+
+        // 3. Precompute linear error spectrum for both Coherence/Novelty DTD and PBFDAF update
+        self.pbfdaf_e_time[..Self::PBFDAF_BLOCK].fill(0.0);
+        self.pbfdaf_e_time[Self::PBFDAF_BLOCK..].copy_from_slice(&self.pbfdaf_e_lin);
+        let _ = self.fft_r2c.process_with_scratch(
+            &mut self.pbfdaf_e_time,
+            &mut self.pbfdaf_e_spec,
+            &mut self.fft_scratch_fwd,
+        );
+
+        // Compute spectral novelty across the full 100 ms partition history:
+        // isolates near-end speech energy at bins where 0..100 ms loudspeaker playback had insufficient energy.
+        let mut novel_err_spec_sum = 0.0f32;
+        for k in 1..Self::PBFDAF_BINS {
+            let e_pwr = self.pbfdaf_e_spec[k].norm_sqr();
+            let s_win_k = self.pbfdaf_x_power[k];
+            if e_pwr > 0.35 * s_win_k + 0.02 {
+                novel_err_spec_sum += e_pwr;
+            }
+        }
+        // Convert unnormalized half-window FFT energy back to time-domain RMS estimate
+        let novel_err_rms = (novel_err_spec_sum * 2.0
+            / (Self::PBFDAF_FFT as f32 * Self::PBFDAF_BLOCK as f32))
+            .sqrt();
+
+        // Combined Geigel, Uncorrelated-Mic-Voice & Post-Convergence Double-Talk Detector (DTD)
+        let prev_ref_rms = (self.pbfdaf_ref_prev
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            / Self::PBFDAF_BLOCK as f32)
+            .sqrt();
+        let local_ref_rms = aligned_ref_rms.max(prev_ref_rms);
+        self.ref_rms_decay = (self.ref_rms_decay * 0.85).max(local_ref_rms);
+
+        let rho_mic_ref = if mic_rms > 0.005 && local_ref_rms > 0.003 {
+            let corr_curr = Self::block_normalized_corr(mic_frame, &self.pbfdaf_ref_aligned_scratch);
+            let corr_prev = Self::block_normalized_corr(mic_frame, &self.pbfdaf_ref_prev);
+            corr_curr.max(corr_prev)
+        } else {
+            0.0
+        };
+        let rho_e_echo = if err_rms > 0.005 && echo_rms > 0.005 {
+            let echo_slice = &self.pbfdaf_y_time[Self::PBFDAF_BLOCK..Self::PBFDAF_FFT];
+            Self::block_normalized_corr(&self.pbfdaf_e_lin, echo_slice)
+        } else {
+            0.0
+        };
+        let rho_e_ref = if err_rms > 0.005 && aligned_ref_rms > 0.005 {
+            let corr_curr = Self::block_normalized_corr(&self.pbfdaf_e_lin, &self.pbfdaf_ref_aligned_scratch);
+            let corr_prev = Self::block_normalized_corr(&self.pbfdaf_e_lin, &self.pbfdaf_ref_prev);
+            corr_curr.max(corr_prev)
+        } else {
+            0.0
+        };
+
+        // Now safe to advance previous aligned ref block x_{k-1} <- x_k for next frame
+        self.pbfdaf_ref_prev.copy_from_slice(&self.pbfdaf_ref_aligned_scratch);
+
+        // Raw-mic vs ref coherence & decayed-reverb Geigel: catches double-talk from frame 0 when user
+        // voice exceeds 78% of the recent 65 ms far-end reverb envelope with low playback correlation,
+        // while staying immune to 25-72 ms room reverberation tails and 0.77 multi-tap rooms.
+        let geigel_dt = far_end_active
+            && mic_rms > 0.006
+            && ((mic_peak > self.ref_peak_decay * 0.88 && mic_rms > self.ref_rms_decay * 0.86)
+                || (mic_rms > self.ref_rms_decay * 0.78 && rho_mic_ref < 0.45));
+
+        // Residual DTD requires active converged echo path (prevents rectangular-window sinc sidelobes
+        // from false-freezing initial PBFDAF adaptation during single-talk onset).
+        let residual_dt = far_end_active
+            && self.pbfdaf_active_frames >= 25
+            && echo_rms > 0.008
+            && rho_e_ref.max(rho_e_echo) < 0.35
+            && ((novel_err_rms > 0.010 && novel_err_rms > self.converged_residual_rms * 2.2)
+                || (err_rms > 0.015
+                    && err_rms > echo_rms * 0.34
+                    && err_rms > self.converged_residual_rms * 3.0));
+
+        let is_double_talk_instant = geigel_dt || residual_dt;
+
+        if is_double_talk_instant {
+            self.double_talk_hangover = 22; // 220 ms hangover bridges natural syllable gaps during active speech
+            self.far_end_only_hangover = 0; // Immediately release far-end-only mode on user speech onset
+        } else if self.double_talk_hangover > 0 {
+            self.double_talk_hangover -= 1;
+        }
+        self.is_double_talk = self.double_talk_hangover > 0;
+
+        if !self.is_double_talk && !is_double_talk_instant {
+            if self.pbfdaf_active_frames >= 15 && echo_rms > 0.015 && err_rms < echo_rms * 0.30 {
+                self.converged_residual_rms = (self.converged_residual_rms * 0.95 + err_rms * 0.05).max(0.004);
+            }
+            if far_end_active && (echo_rms > 0.004 || !ref_is_silent) {
+                self.far_end_only_hangover = 12; // 120 ms tail guard
+            } else if self.far_end_only_hangover > 0 {
+                self.far_end_only_hangover -= 1;
+            }
+        }
+
+        // 4. Constrained Causal-Tapered PBFDAF Weight Adaptation (completely frozen during double-talk!)
+        // Tapered step and mild causal leak on late partitions prevent cross-partition harmonic nullspace
+        // ringing at syllable endings while still modeling full 100 ms room reverberation tails.
+        if far_end_active && !self.is_double_talk && !is_double_talk_instant {
+            let mean_bin_power = self.pbfdaf_x_power.iter().sum::<f32>() / Self::PBFDAF_BINS as f32;
+            let reg_floor = (0.02 * mean_bin_power).max(0.35);
+            let mu = if self.pbfdaf_active_frames < 50 { 0.90f32 } else { 0.70f32 };
+
+            let mut weight_h_energy = 0.0f32;
+            for p in 0..Self::PBFDAF_PARTITIONS {
+                let ring_idx = (head + Self::PBFDAF_PARTITIONS - p) % Self::PBFDAF_PARTITIONS;
+                let x_p = &self.pbfdaf_x_spec_ring[ring_idx];
+                let part_mu = if p <= 2 {
+                    mu
+                } else {
+                    mu * 0.85f32.powi((p - 2) as i32)
+                };
+                let leak = match p {
+                    0 | 1 => 0.9999f32,
+                    2 => 0.9995f32,
+                    _ => 0.9965f32,
+                };
+                for k in 0..Self::PBFDAF_BINS {
+                    let denom = self.pbfdaf_x_power[k].max(reg_floor);
+                    let step = part_mu / denom;
+                    self.pbfdaf_grad_spec[k] = (self.pbfdaf_e_spec[k] * x_p[k].conj()) * step;
+                }
+                self.pbfdaf_grad_spec[0].im = 0.0;
+                self.pbfdaf_grad_spec[Self::PBFDAF_BINS - 1].im = 0.0;
+
+                let _ = self.fft_c2r.process_with_scratch(
+                    &mut self.pbfdaf_grad_spec,
+                    &mut self.pbfdaf_grad_time,
+                    &mut self.fft_scratch_inv,
+                );
+                for g in self.pbfdaf_grad_time.iter_mut().take(Self::PBFDAF_BLOCK) {
+                    *g *= inv_fft;
+                }
+                self.pbfdaf_grad_time[Self::PBFDAF_BLOCK..].fill(0.0);
+
+                let _ = self.fft_r2c.process_with_scratch(
+                    &mut self.pbfdaf_grad_time,
+                    &mut self.pbfdaf_grad_constrained,
+                    &mut self.fft_scratch_fwd,
+                );
+
+                let mut part_spec_energy = 0.0f32;
+                let w_p = &mut self.pbfdaf_weights[p];
+                for k in 0..Self::PBFDAF_BINS {
+                    let updated = w_p[k] * leak + self.pbfdaf_grad_constrained[k];
+                    let mag_sq = updated.norm_sqr();
+                    let bounded = if mag_sq > 1.56 {
+                        updated * (1.25 / mag_sq.sqrt())
+                    } else {
+                        updated
+                    };
+                    w_p[k] = bounded;
+                    let mult = if k == 0 || k == Self::PBFDAF_BINS - 1 { 1.0f32 } else { 2.0f32 };
+                    part_spec_energy += mult * bounded.norm_sqr();
+                }
+                self.pbfdaf_part_energy[p] = part_spec_energy * inv_fft;
+                weight_h_energy += part_spec_energy;
+            }
+            self.pbfdaf_active_frames += 1;
+
+            // Parseval physical echo impulse energy guard: ||h||_2^2 = sum_k |W[k]|^2 / N_FFT <= 0.90
+            let h_energy_norm = weight_h_energy * inv_fft;
+            if h_energy_norm > 2.5 && self.divergence_cooldown == 0 {
+                self.divergence_resets += 1;
+                self.divergence_cooldown = 500;
+                for p in 0..Self::PBFDAF_PARTITIONS {
+                    for w in self.pbfdaf_weights[p].iter_mut() {
+                        *w *= 0.1;
+                    }
+                    self.pbfdaf_part_energy[p] *= 0.01;
+                }
+            } else if h_energy_norm > 0.90 {
+                let scale = (0.85 / h_energy_norm).sqrt();
+                let scale_sq = scale * scale;
+                for p in 0..Self::PBFDAF_PARTITIONS {
+                    for w in self.pbfdaf_weights[p].iter_mut() {
+                        *w *= scale;
+                    }
+                    self.pbfdaf_part_energy[p] *= scale_sq;
+                }
+            }
+        }
+
+        // 5. Smooth Sample-Level NLP & Crossfade output (no binary threshold jumps!)
+        let nlp_active_single_talk = far_end_active
+            && !self.is_double_talk
+            && !is_double_talk_instant
+            && (echo_rms > 0.004 || self.far_end_only_hangover > 0);
+
+        let mut out_err_energy = 0.0f32;
+        for i in 0..Self::PBFDAF_BLOCK {
+            let in_val = mic_frame[i];
+            let e_lin = self.pbfdaf_e_lin[i];
+            let echo_s = in_val - e_lin;
+            self.mic_energy_tracker += 0.02 * (in_val * in_val - self.mic_energy_tracker);
+            self.echo_energy_tracker += 0.02 * (echo_s * echo_s - self.echo_energy_tracker);
+
+            let target_nlp = if nlp_active_single_talk && self.echo_energy_tracker > 2e-5 {
+                // Constant-target residual NLP: full 0.86 (-17 dB) when linear residual >= 9% of echo,
+                // easing smoothly to 0.20 (-2 dB) once linear PBFDAF alone achieves > 33 dB ERLE.
+                let lin_res_ratio = (err_rms / (echo_rms + 1e-6)).clamp(0.0, 1.0);
+                let t = ((lin_res_ratio - 0.022) / 0.068).clamp(0.0, 1.0);
+                let nlp_cap = 0.20 + 0.66 * t;
+                (self.echo_energy_tracker / (self.mic_energy_tracker + 1e-6)).clamp(0.0, nlp_cap)
+            } else {
+                0.0
+            };
+            let nlp_rate = if self.is_double_talk || is_double_talk_instant {
+                0.04 // Fast drop when user begins talking (< 2 ms)
+            } else if target_nlp > self.smoothed_nlp_gain {
+                0.0015 // Gentle attack prevents abrupt envelope steps between 10 ms frames
+            } else {
+                0.001
+            };
+            self.smoothed_nlp_gain += nlp_rate * (target_nlp - self.smoothed_nlp_gain);
+            let cleaned = e_lin * (1.0 - self.smoothed_nlp_gain);
+
+            self.active_crossfade_gain += (target_crossfade - self.active_crossfade_gain) * 0.02;
+            let out_val = if self.active_crossfade_gain <= 0.001 {
+                self.active_crossfade_gain = 0.0;
+                in_val
+            } else if self.active_crossfade_gain >= 0.999 {
+                self.active_crossfade_gain = 1.0;
+                cleaned
+            } else {
+                in_val * (1.0 - self.active_crossfade_gain) + cleaned * self.active_crossfade_gain
+            };
+            mic_frame[i] = out_val;
+            out_err_energy += out_val * out_val;
+        }
+
+        if mic_energy > 1e-6 {
+            let erle = 10.0 * (mic_energy / out_err_energy.max(1e-8)).log10();
+            self.last_erle_db = self.last_erle_db * 0.95 + erle.clamp(0.0, 60.0) * 0.05;
+        }
+        if self.divergence_cooldown > 0 {
+            self.divergence_cooldown -= 1;
+        }
+    }
+
     /// Passthrough sample bypass when reference is silent or uncorrelated, preserving delay line state.
     #[inline(always)]
     pub fn process_sample_bypass(&mut self, mic_sample: f32, raw_ref_sample: f32) -> f32 {
@@ -517,6 +1047,7 @@ impl EchoCanceller {
         if !self.enabled {
             self.bypass_reason_code = 5; // Disabled
             self.bypassed_frames += 1;
+            self.far_end_only_hangover = 0;
             return;
         }
 
@@ -586,57 +1117,60 @@ impl EchoCanceller {
             self.active_dwell_counter = 20; // 200 ms dwell hangover covers room reverberation tail
         }
 
-        let mut in_mic_energy = 0.0f32;
-        let mut out_err_energy = 0.0f32;
         let should_process = self.delay_locked && (self.active_dwell_counter > 0 || !ref_is_silent);
-        let target_crossfade = if should_process { 1.0f32 } else { 0.0f32 };
 
-        for i in 0..frame_len {
-            let in_val = mic_frame[i];
-            let ref_sample = self.ref_scratch[i];
-            // Smooth spline crossfade avoids all abrupt boundary discontinuities
-            self.active_crossfade_gain += (target_crossfade - self.active_crossfade_gain) * 0.02;
-            let out_val = if self.active_crossfade_gain <= 0.001 {
-                self.active_crossfade_gain = 0.0;
-                self.process_sample_bypass(in_val, ref_sample)
-            } else if self.active_crossfade_gain >= 0.999 {
-                self.active_crossfade_gain = 1.0;
-                self.process_sample(in_val, ref_sample)
-            } else {
-                let p_val = self.process_sample(in_val, ref_sample);
-                in_val * (1.0 - self.active_crossfade_gain) + p_val * self.active_crossfade_gain
-            };
-            mic_frame[i] = out_val;
+        if frame_len == Self::PBFDAF_BLOCK {
+            self.process_block_pbfdaf(mic_frame, should_process, ref_is_silent);
+        } else {
+            // Sample-by-sample NLMS fallback for arbitrary non-10ms drift chunk sizes
+            let mut in_mic_energy = 0.0f32;
+            let mut out_err_energy = 0.0f32;
+            let target_crossfade = if should_process { 1.0f32 } else { 0.0f32 };
 
-            in_mic_energy += in_val * in_val;
-            out_err_energy += out_val * out_val;
-        }
+            for i in 0..frame_len {
+                let in_val = mic_frame[i];
+                let ref_sample = self.ref_scratch[i];
+                self.active_crossfade_gain += (target_crossfade - self.active_crossfade_gain) * 0.02;
+                let out_val = if self.active_crossfade_gain <= 0.001 {
+                    self.active_crossfade_gain = 0.0;
+                    self.process_sample_bypass(in_val, ref_sample)
+                } else if self.active_crossfade_gain >= 0.999 {
+                    self.active_crossfade_gain = 1.0;
+                    self.process_sample(in_val, ref_sample)
+                } else {
+                    let p_val = self.process_sample(in_val, ref_sample);
+                    in_val * (1.0 - self.active_crossfade_gain) + p_val * self.active_crossfade_gain
+                };
+                mic_frame[i] = out_val;
 
-        // Update ERLE metric
-        if in_mic_energy > 1e-6 {
-            let erle = 10.0 * (in_mic_energy / out_err_energy.max(1e-8)).log10();
-            self.last_erle_db = self.last_erle_db * 0.95 + erle.clamp(0.0, 60.0) * 0.05;
-        }
-
-        // Divergence & weight energy ceiling protection:
-        let mut weight_norm_sq = 0.0f32;
-        for &w in &self.weights {
-            weight_norm_sq += w * w;
-        }
-        if weight_norm_sq > 2.0 && self.divergence_cooldown == 0 {
-            self.divergence_resets += 1;
-            self.divergence_cooldown = 500; // 5.0 s cooldown
-            for w in self.weights.iter_mut() {
-                *w *= 0.1; // Soft attenuation instead of hard zeroing!
+                in_mic_energy += in_val * in_val;
+                out_err_energy += out_val * out_val;
             }
-        } else if weight_norm_sq > 0.8 {
-            let scale = (0.7 / weight_norm_sq).sqrt();
-            for w in self.weights.iter_mut() {
-                *w *= scale;
+
+            if in_mic_energy > 1e-6 {
+                let erle = 10.0 * (in_mic_energy / out_err_energy.max(1e-8)).log10();
+                self.last_erle_db = self.last_erle_db * 0.95 + erle.clamp(0.0, 60.0) * 0.05;
             }
-        }
-        if self.divergence_cooldown > 0 {
-            self.divergence_cooldown -= 1;
+
+            let mut weight_norm_sq = 0.0f32;
+            for &w in &self.weights {
+                weight_norm_sq += w * w;
+            }
+            if weight_norm_sq > 2.0 && self.divergence_cooldown == 0 {
+                self.divergence_resets += 1;
+                self.divergence_cooldown = 500;
+                for w in self.weights.iter_mut() {
+                    *w *= 0.1;
+                }
+            } else if weight_norm_sq > 0.8 {
+                let scale = (0.7 / weight_norm_sq).sqrt();
+                for w in self.weights.iter_mut() {
+                    *w *= scale;
+                }
+            }
+            if self.divergence_cooldown > 0 {
+                self.divergence_cooldown -= 1;
+            }
         }
 
         // Reclaim memory in ref_fifo promptly
@@ -838,5 +1372,103 @@ mod tests {
             "AEC weights diverged during double-talk: before={}, after={}",
             weight_norm_before, weight_norm_after
         );
+    }
+
+    #[test]
+    fn test_pbfdaf_long_reverb_room_and_double_talk() {
+        use std::f32::consts::PI;
+
+        let sample_rate = 48000;
+        let total_samples = 4 * sample_rate;
+        let mut far_end_ref = vec![0.0f32; total_samples];
+        let mut mic_signal = vec![0.0f32; total_samples];
+
+        // Rich multi-harmonic non-stationary speaker audio
+        for i in 0..total_samples {
+            let t = i as f32 / sample_rate as f32;
+            let f0 = 150.0 + 60.0 * (2.0 * PI * 2.2 * t).sin();
+            let env = 0.55 + 0.45 * (2.0 * PI * 3.1 * t).sin();
+            let mut s = 0.0f32;
+            for h in 1..=6 {
+                s += (0.28 / (h as f32).sqrt()) * (2.0 * PI * f0 * h as f32 * t).sin();
+            }
+            far_end_ref[i] = s * env * 0.40;
+        }
+
+        // Simulate realistic 35 ms hardware delay + 72 ms room reverb tail (35..107 ms total span!)
+        let bulk = 1680; // 35 ms
+        let taps: [(usize, f32); 6] = [
+            (0, 0.34),
+            (240, 0.20),   // +5 ms
+            (720, 0.14),   // +15 ms
+            (1536, 0.10),  // +32 ms
+            (2496, 0.07),  // +52 ms
+            (3456, 0.05),  // +72 ms
+        ];
+        for i in bulk..total_samples {
+            let mut e = 0.0f32;
+            for &(off, g) in &taps {
+                if i >= bulk + off {
+                    e += far_end_ref[i - bulk - off] * g;
+                }
+            }
+            mic_signal[i] = e;
+        }
+
+        // Double-talk user speech from 2.8s to 3.5s
+        let dt_start = (2.8 * sample_rate as f32) as usize;
+        let dt_end = (3.5 * sample_rate as f32) as usize;
+        let mut near_end = vec![0.0f32; total_samples];
+        for i in dt_start..dt_end {
+            let t = i as f32 / sample_rate as f32;
+            near_end[i] = 0.22 * (2.0 * PI * 125.0 * t).sin() + 0.10 * (2.0 * PI * 375.0 * t).sin();
+            mic_signal[i] += near_end[i];
+        }
+
+        let mut aec = EchoCanceller::default_preset();
+        aec.reset();
+        aec.set_enabled(true);
+        aec.set_bulk_delay_samples(bulk);
+
+        let frame_size = 480;
+        let mut cleaned = Vec::with_capacity(total_samples);
+        let mut far_end_only_on_echo = false;
+        let mut dt_triggered_on_speech = false;
+
+        for f in 0..(total_samples / frame_size) {
+            let start = f * frame_size;
+            let end = start + frame_size;
+            aec.feed_reference(&far_end_ref[start..end]);
+            let mut frame = mic_signal[start..end].to_vec();
+            aec.process_mic_frame(&mut frame);
+            cleaned.extend_from_slice(&frame);
+
+            if (150..260).contains(&f) && aec.is_far_end_only() {
+                far_end_only_on_echo = true;
+            }
+            if (285..345).contains(&f) && aec.is_double_talk() {
+                dt_triggered_on_speech = true;
+            }
+        }
+
+        let eval_echo_start = (1.5 * sample_rate as f32) as usize;
+        let eval_echo_end = (2.7 * sample_rate as f32) as usize;
+        let in_e: f32 = mic_signal[eval_echo_start..eval_echo_end].iter().map(|x| x * x).sum();
+        let out_e: f32 = cleaned[eval_echo_start..eval_echo_end].iter().map(|x| x * x).sum();
+        let reverb_erle_db = 10.0 * (in_e / out_e.max(1e-9)).log10();
+
+        let near_e: f32 = near_end[dt_start + 960..dt_end - 960].iter().map(|x| x * x).sum();
+        let dt_out_e: f32 = cleaned[dt_start + 960..dt_end - 960].iter().map(|x| x * x).sum();
+        let near_delta_db = (10.0 * (dt_out_e.max(1e-9) / near_e.max(1e-9)).log10()).abs();
+
+        println!(
+            "Long-Reverb Room AEC ERLE = {:.2} dB, Near-End Delta = {:.2} dB",
+            reverb_erle_db, near_delta_db
+        );
+
+        assert!(far_end_only_on_echo, "Expected is_far_end_only() true during pure speaker echo");
+        assert!(dt_triggered_on_speech, "Expected double-talk detection during simultaneous speech");
+        assert!(reverb_erle_db >= 25.0, "Long reverb ERLE too low: {:.2} dB", reverb_erle_db);
+        assert!(near_delta_db < 1.5, "Near-end double-talk voice distorted: {:.2} dB", near_delta_db);
     }
 }

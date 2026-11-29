@@ -24,6 +24,7 @@ pub struct MaxQualityEngine {
     in_speech_env: f32,
     out_speech_env: f32,
     speech_hangover: usize,
+    far_end_echo_only: bool,
     limiter: SoftLimiter,
     scratch_in: Box<[f32; Self::FRAME_SIZE]>,
     scratch_out: Box<[f32; Self::FRAME_SIZE]>,
@@ -52,6 +53,7 @@ impl MaxQualityEngine {
             in_speech_env: 0.10,
             out_speech_env: 0.10,
             speech_hangover: 10,
+            far_end_echo_only: false,
             limiter: SoftLimiter::default_preset(),
             scratch_in: Box::new([0.0f32; Self::FRAME_SIZE]),
             scratch_out: Box::new([0.0f32; Self::FRAME_SIZE]),
@@ -91,6 +93,13 @@ impl MaxQualityEngine {
     pub fn is_speech_active(&self) -> bool {
         self.last_lsnr > -1.0 || (self.last_lsnr > -6.0 && self.rnnoise_vad >= 0.25)
     }
+
+    /// Signals that AEC is actively suppressing pure far-end speaker audio with no double-talk,
+    /// preventing DFNet3/RNNoise makeup gain from amplifying nonlinear echo harmonics.
+    #[inline]
+    pub fn set_far_end_echo_only(&mut self, active: bool) {
+        self.far_end_echo_only = active;
+    }
 }
 
 impl Default for MaxQualityEngine {
@@ -115,6 +124,7 @@ impl DenoiseEngine for MaxQualityEngine {
         self.in_speech_env = 0.10;
         self.out_speech_env = 0.10;
         self.speech_hangover = 10;
+        self.far_end_echo_only = false;
         self.scratch_in.fill(0.0);
         self.scratch_out.fill(0.0);
         self.rnnoise_scratch_in.fill(0.0);
@@ -160,11 +170,17 @@ impl DenoiseEngine for MaxQualityEngine {
             .process_frame(&mut *self.rnnoise_scratch_out, &*self.rnnoise_scratch_in);
 
         // Dual-neural Krisp-grade speech gate: rejects extra single noise bursts from silence
-        // while keeping ongoing loud speech/plosives (speech_hangover > 0) open without chopping
-        let is_speech = (self.last_lsnr > -1.0 && out_rms > 0.0012)
-            || (self.last_lsnr > -6.0 && self.rnnoise_vad >= 0.25 && out_rms > 0.0025)
-            || (self.last_lsnr > -10.0 && out_rms > 0.015)
-            || (out_rms > 0.045 && (self.speech_hangover > 0 || self.rnnoise_vad >= 0.22));
+        // while keeping ongoing loud speech/plosives (speech_hangover > 0) open without chopping.
+        // When AEC confirms pure far-end speaker audio with no double-talk, require overwhelming
+        // near-end speech confidence so nonlinear echo residue cannot keep the gate or makeup open.
+        let is_speech = if self.far_end_echo_only {
+            out_rms > 0.032 && self.last_lsnr > 3.0 && self.rnnoise_vad >= 0.65
+        } else {
+            (self.last_lsnr > -1.0 && out_rms > 0.0012)
+                || (self.last_lsnr > -6.0 && self.rnnoise_vad >= 0.25 && out_rms > 0.0025)
+                || (self.last_lsnr > -10.0 && out_rms > 0.015)
+                || (out_rms > 0.045 && (self.speech_hangover > 0 || self.rnnoise_vad >= 0.22))
+        };
 
         if is_speech && self.suppression_factor > 0.01 {
             self.speech_hangover = 15; // 150 ms hangover preserves natural word cadence
@@ -178,14 +194,15 @@ impl DenoiseEngine for MaxQualityEngine {
             };
         } else if self.suppression_factor <= 0.01 {
             self.target_gain = 1.0;
-        } else if self.speech_hangover > 0 {
+        } else if self.speech_hangover > 0 && !self.far_end_echo_only {
             if self.last_lsnr < -4.0 && self.rnnoise_vad < 0.20 {
                 self.speech_hangover = self.speech_hangover.saturating_sub(2);
             } else {
                 self.speech_hangover -= 1;
             }
         } else {
-            // Non-speech pause: gate rapidly to digital silence (0.0 at 100% suppression)
+            // Non-speech pause (or pure far-end speaker playback): gate rapidly to digital silence
+            self.speech_hangover = 0;
             self.target_gain = (1.0 - self.suppression_factor).clamp(0.0, 1.0);
         }
 
