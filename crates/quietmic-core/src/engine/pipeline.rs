@@ -615,12 +615,19 @@ impl AudioPipeline {
         };
 
         if raw_active {
-            // Short 30 ms bridge prevents mid-word consonant dips without trailing noise leakage
-            self.speech_gate_hangover = if aec_far_end_only { 0 } else { 3 };
+            // 120 ms hangover on neural engines preserves natural word tails; tight 30 ms on Light
+            self.speech_gate_hangover = if aec_far_end_only {
+                0
+            } else if matches!(self.active_engine, ActiveEngine::Light(_)) {
+                3
+            } else {
+                12
+            };
         } else if self.speech_gate_hangover > 0 && !aec_far_end_only {
             self.speech_gate_hangover -= 1;
         }
-        let is_active = raw_active || (!aec_far_end_only && self.speech_gate_hangover > 0 && post_rms >= 0.02);
+        let min_hangover_rms = if matches!(self.active_engine, ActiveEngine::Light(_)) { 0.02 } else { 0.004 };
+        let is_active = raw_active || (!aec_far_end_only && self.speech_gate_hangover > 0 && post_rms >= min_hangover_rms);
 
         if !raw_active && self.speech_gate_hangover == 0 && engine_speech_conf < 0.28 && self.auto_sensitivity.is_enabled() {
             let dry_rms = {
@@ -632,9 +639,9 @@ impl AudioPipeline {
         }
 
         if !is_active && (self.strength >= 0.85 || (aec_far_end_only && self.strength >= 0.70)) {
-            // Smooth fade-to-zero eliminates residual background noise & speaker echo in pauses
+            // Smooth ~6 ms exponential fade-to-zero eliminates background noise & echo without hard-chopping words
             for s in self.wet_buffer.iter_mut() {
-                self.post_gate_gain *= 0.970;
+                self.post_gate_gain *= 0.9965;
                 if self.post_gate_gain < 1e-4 {
                     self.post_gate_gain = 0.0;
                 }

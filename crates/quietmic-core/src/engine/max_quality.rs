@@ -223,15 +223,15 @@ impl DenoiseEngine for MaxQualityEngine {
             self.rnn_speech_streak >= 3 && vad_delayed >= 0.55 && vad_now >= 0.45 && rnn_rms >= in_rms * 0.38;
         let severe_df_collapse = sustained_rnn_speech
             && ((self.last_lsnr < 12.0 && df_rms < rnn_rms * 0.15)
-                || (self.last_lsnr < -2.2 && df_rms < rnn_rms * 0.45));
+                || (self.last_lsnr < -2.2 && df_rms < rnn_rms * 0.35));
         if severe_df_collapse {
             self.df_collapse_streak = self.df_collapse_streak.saturating_add(1);
         } else {
             self.df_collapse_streak = 0;
         }
-        if sustained_rnn_speech
-            && ((self.last_lsnr > 12.0 && df_rms < rnn_rms * 0.52) || df_rms < rnn_rms * 0.38)
-        {
+        // Only rescue sustained long-speech attenuation if DFNet3 genuinely collapses (< 22% of RNNoise)
+        // for >= 60 ms, preventing comb-filtering/phasing on normal consonants and breaths.
+        if sustained_rnn_speech && df_rms < rnn_rms * 0.22 {
             self.df_soft_squash_streak = self.df_soft_squash_streak.saturating_add(1);
         } else {
             self.df_soft_squash_streak = 0;
@@ -246,10 +246,9 @@ impl DenoiseEngine for MaxQualityEngine {
             vad_delayed.max(vad_now)
         };
 
-        // Seamless phase-locked dual-neural rescue: engages rapidly on acute overdrive/collapse
-        // or when DFNet3 over-attenuates quiet continuous syllables during verified clean speech (>= 20 ms).
+        // Seamless phase-locked dual-neural rescue: engages only on true overdrive/normalizer collapse.
         let need_rescue = !self.far_end_echo_only
-            && (self.df_collapse_streak >= 2 || self.df_soft_squash_streak >= 2);
+            && (self.df_collapse_streak >= 2 || self.df_soft_squash_streak >= 6);
         let target_rescue = if need_rescue { 1.0f32 } else { 0.0f32 };
         let start_rescue = self.df_rescue_blend;
         let rescue_slew = if target_rescue > self.df_rescue_blend { 0.48 } else { 0.18 };
@@ -300,19 +299,23 @@ impl MaxQualityEngine {
 
         if is_speech && self.suppression_factor > 0.01 {
             self.speech_hangover = 18; // 180 ms hangover preserves natural Bengali/English cadence without chops
-            let env_decay = if in_rms < self.in_speech_env * 0.5 { 0.82 } else { 0.92 };
+            let env_decay = if in_rms < self.in_speech_env * 0.5 { 0.85 } else { 0.92 };
             self.in_speech_env = self.in_speech_env * env_decay + in_rms * (1.0 - env_decay);
             self.out_speech_env = self.out_speech_env * env_decay + out_rms * (1.0 - env_decay);
-            // Preserve clean syllable troughs without distorting noisy low-LSNR mixtures:
-            // when DFNet3 reports high clean SNR (> +14 dB) yet transiently over-attenuates a soft
-            // syllable valley, gently compensate immediately rather than waiting on slow EMA lag.
-            let env_ratio = (self.in_speech_env / self.out_speech_env.max(1e-4)).clamp(1.0, 4.5);
-            let clean_valley_ratio = if self.last_lsnr > 14.0 && out_rms > 0.0015 && in_rms < 0.09 {
-                (in_rms / out_rms).clamp(1.0, 4.5)
+            // Smooth, natural speech level preservation without breath pumping:
+            // only compensate DFNet3 valley attenuation on verified clean foreground vowels (lsnr > +16 dB, vad >= 0.70)
+            let env_ratio = (self.in_speech_env / self.out_speech_env.max(1e-4)).clamp(1.0, 4.2);
+            let clean_valley_ratio = if self.last_lsnr > 16.0
+                && self.rnnoise_vad >= 0.70
+                && in_rms > 0.015
+                && in_rms < 0.075
+                && out_rms > 0.002
+            {
+                (in_rms / out_rms).clamp(1.0, 4.2)
             } else {
                 1.0
             };
-            let ratio = env_ratio.max(clean_valley_ratio).clamp(1.0, 4.5);
+            let ratio = env_ratio.max(clean_valley_ratio).clamp(1.0, 4.2);
             self.target_gain = if frame_peak * ratio > 0.84 {
                 (0.84 / frame_peak).min(ratio)
             } else {
@@ -327,28 +330,20 @@ impl MaxQualityEngine {
                 self.speech_hangover -= 1;
             }
         } else {
-            // Non-speech pause (or pure far-end speaker playback): gate rapidly to digital silence
+            // Non-speech pause (or pure far-end speaker playback): gate smoothly to digital silence
             self.speech_hangover = 0;
             self.target_gain = (1.0 - self.suppression_factor).clamp(0.0, 1.0);
         }
 
-        let slew = if self.target_gain > self.current_gain {
-            if in_rms < 0.09 { 0.65 } else { 0.35 }
-        } else {
-            0.35
-        };
+        let slew = if self.target_gain > self.current_gain { 0.58 } else { 0.30 };
         self.current_gain += (self.target_gain - self.current_gain) * slew;
         if self.target_gain == 0.0 && self.current_gain < 1e-4 {
             self.current_gain = 0.0;
         }
 
         // Sample-by-sample continuous linear interpolation (lerp) prevents frame-boundary clicks
-        // while clamping hot onset step-ups so quiet->scream transitions never overshoot sample 0.
-        let start_gain = if frame_peak > 0.25 && self.prev_gain > 1.35 {
-            self.prev_gain.min(0.65 / frame_peak)
-        } else {
-            self.prev_gain
-        };
+        let max_safe_start = if frame_peak > 1e-4 { 0.84 / frame_peak } else { self.prev_gain };
+        let start_gain = self.prev_gain.min(max_safe_start);
         let end_gain = self.current_gain;
         for i in 0..Self::FRAME_SIZE {
             let t = i as f32 / Self::FRAME_SIZE as f32;
