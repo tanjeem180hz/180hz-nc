@@ -8,12 +8,12 @@
 
 | Mode | AEC Enabled | Mean Frame (µs) | P99 Frame (µs) | Max Frame (µs) | RTF | Heap Allocs/Frame | Peak RAM (MB) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Light (RNNoise)** | No | **58.7 µs** | 83.6 µs | 203.0 µs | **0.0059** | **0** | 34.01 MB |
-| **Light (RNNoise)** | Yes | **63.0 µs** | 93.6 µs | 255.0 µs | **0.0064** | **0** | 34.01 MB |
-| **Standard (DeepFilterNet3)** | No | **33.1 µs** | 50.1 µs | 162.0 µs | **0.0034** | **0** | 34.01 MB |
-| **Standard (DeepFilterNet3)** | Yes | **36.3 µs** | 54.4 µs | 170.0 µs | **0.0037** | **0** | 34.01 MB |
-| **Voice Isolation** | No | **64.5 µs** | 119.0 µs | 224.0 µs | **0.0065** | **0** | 34.01 MB |
-| **Voice Isolation** | Yes | **68.6 µs** | 123.5 µs | 426.0 µs | **0.0069** | **0** | 34.01 MB |
+| **Light (RNNoise)** | No | **69.0 µs** | 143.7 µs | 570.0 µs | **0.0070** | **0** | 34.01 MB |
+| **Light (RNNoise)** | Yes | **72.0 µs** | 138.5 µs | 602.0 µs | **0.0073** | **0** | 34.01 MB |
+| **Standard (DeepFilterNet3)** | No | **37.5 µs** | 71.0 µs | 509.0 µs | **0.0038** | **0** | 34.01 MB |
+| **Standard (DeepFilterNet3)** | Yes | **42.6 µs** | 77.6 µs | 321.0 µs | **0.0044** | **0** | 34.01 MB |
+| **Voice Isolation** | No | **71.5 µs** | 122.2 µs | 250.0 µs | **0.0072** | **0** | 34.01 MB |
+| **Voice Isolation** | Yes | **74.6 µs** | 133.0 µs | 233.0 µs | **0.0076** | **0** | 34.01 MB |
 
 ## 2. Objective Speech Quality & Noise Suppression Matrix
 

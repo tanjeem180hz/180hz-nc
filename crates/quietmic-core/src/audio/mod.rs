@@ -4,6 +4,7 @@ pub mod live_monitor;
 pub mod mmcss;
 pub mod mock;
 pub mod stream;
+pub mod virtual_mic_health;
 pub mod windows_diag;
 
 pub use device::{
@@ -15,4 +16,7 @@ pub use live_monitor::{LiveMonitorController, LiveMonitorStatus, LiveMonitorTapP
 pub use mmcss::MmcssHandle;
 pub use mock::{MockDeviceManager, MockStreamHarness};
 pub use stream::{AudioMetrics, AudioStreamController};
+pub use virtual_mic_health::{
+    ensure_virtual_mic_shared_mode_ready, probe_virtual_mic_shared_mode, VirtualMicHealthReport,
+};
 pub use windows_diag::SystemAudioDiagnostic;

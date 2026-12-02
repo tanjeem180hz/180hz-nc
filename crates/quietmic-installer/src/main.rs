@@ -2,16 +2,23 @@
 
 mod gui;
 
+use std::ffi::c_void;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::core::{Interface, GUID, HRESULT, HSTRING, IUnknown, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    eCapture, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEXTENSIBLE_0,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    IPersistFile,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, IPersistFile,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
@@ -422,6 +429,11 @@ fn configure_virtual_mic_devices(app_exe_path: &Path) -> Result<(), String> {
                             "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3",
                             &fmt_48k_float,
                         );
+                        any_changed |= reg_set_binary_if_changed(
+                            h_prop_key,
+                            "{624f56de-fd24-473e-814a-de40aacaed16},3",
+                            &fmt_48k_float,
+                        );
                     }
                     let _ = RegCloseKey(h_prop_key);
 
@@ -480,10 +492,169 @@ fn configure_virtual_mic_devices(app_exe_path: &Path) -> Result<(), String> {
             .args(["start", "audiosrv"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(600));
     }
 
+    sync_vbcable_policy_formats();
+
     Ok(())
+}
+
+/// Synchronizes Windows Audio Policy (`IPolicyConfig::SetDeviceFormat`) and ensures
+/// virtual mic endpoints are unmuted and unity-gain so Shared Mode initializes cleanly
+/// without `AUDCLNT_E_UNSUPPORTED_FORMAT` (`0x88890008`).
+fn sync_vbcable_policy_formats() {
+    const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    let make_pcm_48k = |bits: u16| -> WAVEFORMATEXTENSIBLE {
+        let block_align = 2 * (bits / 8);
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: 0xFFFE,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 48_000 * block_align as u32,
+                nBlockAlign: block_align,
+                wBitsPerSample: bits,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: bits,
+            },
+            dwChannelMask: 3,
+            SubFormat: SUBTYPE_PCM,
+        }
+    };
+
+    let mix_fmt = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xFFFE,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: 32,
+        },
+        dwChannelMask: 3,
+        SubFormat: SUBTYPE_IEEE_FLOAT,
+    };
+
+    unsafe {
+        let hr_com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr_com.is_ok() && hr_com != HRESULT(0x8001_0106u32 as i32);
+
+        for _attempt in 0..5 {
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                continue;
+            };
+            let Ok(unk) = CoCreateInstance::<_, IUnknown>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+            else {
+                break;
+            };
+            let mut pc_ptr: *mut c_void = std::ptr::null_mut();
+            if unk.query(&IID_IPOLICY_CONFIG, &mut pc_ptr).is_err() || pc_ptr.is_null() {
+                break;
+            }
+            let vtbl = *(pc_ptr as *const *const usize);
+            let set_dev_fmt: unsafe extern "system" fn(
+                *mut c_void,
+                PCWSTR,
+                *const WAVEFORMATEX,
+                *const WAVEFORMATEX,
+            ) -> HRESULT = std::mem::transmute(*vtbl.add(6));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+
+            let mut found_endpoints = 0usize;
+            for (flow, flow_dir) in [(eRender, "Render"), (eCapture, "Capture")] {
+                let Ok(coll) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+                    continue;
+                };
+                for idx in 0..coll.GetCount().unwrap_or(0) {
+                    let Ok(dev) = coll.Item(idx) else {
+                        continue;
+                    };
+                    let Ok(id_pwstr) = dev.GetId() else {
+                        continue;
+                    };
+                    let id_str = id_pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(id_pwstr.as_ptr() as *const _));
+                    if id_str.is_empty() {
+                        continue;
+                    }
+
+                    let guid = id_str.rsplit('.').next().unwrap_or(&id_str);
+                    let prop_path = format!(
+                        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\{}\\{}\\Properties",
+                        flow_dir, guid
+                    );
+                    let h_path = HSTRING::from(prop_path);
+                    let mut hkey = HKEY::default();
+                    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &h_path, 0, KEY_READ, &mut hkey).is_err() {
+                        continue;
+                    }
+                    let hwid = reg_read_string(hkey, "{9dad2fed-3c19-4cde-b3c9-1bd56be25698},0");
+                    let name = reg_read_string(hkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+                    let desc = reg_read_string(hkey, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+                    let _ = RegCloseKey(hkey);
+
+                    if !is_vbcable_endpoint_props(
+                        hwid.as_deref(),
+                        name.as_deref(),
+                        desc.as_deref(),
+                    ) {
+                        continue;
+                    }
+
+                    found_endpoints += 1;
+                    if let Ok(ep_vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = ep_vol.SetMute(false, std::ptr::null());
+                        let _ = ep_vol.SetMasterVolumeLevelScalar(1.0, std::ptr::null());
+                    }
+
+                    let mut dev_fmt = make_pcm_48k(24);
+                    if let Ok(ac) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        if ac
+                            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &dev_fmt.Format, None)
+                            .is_err()
+                        {
+                            let f16 = make_pcm_48k(16);
+                            if ac
+                                .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &f16.Format, None)
+                                .is_ok()
+                            {
+                                dev_fmt = f16;
+                            }
+                        }
+                    }
+
+                    let id_h = HSTRING::from(id_str.as_str());
+                    let _ = set_dev_fmt(pc_ptr, PCWSTR(id_h.as_ptr()), &dev_fmt.Format, std::ptr::null());
+                    let _ = set_dev_fmt(pc_ptr, PCWSTR(id_h.as_ptr()), &dev_fmt.Format, &mix_fmt.Format);
+                }
+            }
+
+            release(pc_ptr);
+            if found_endpoints >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
 }
 
 fn install_vbcable_driver() -> Result<(), String> {

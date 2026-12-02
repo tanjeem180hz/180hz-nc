@@ -307,6 +307,14 @@ impl AudioStreamController {
         let running = Arc::new(AtomicBool::new(true));
         let metrics = Arc::new(AudioMetrics::new());
 
+        // Ensure virtual mic ("180Hz Mic" / "180Hz Mic Input") endpoints are unmuted,
+        // unity-gain, and format-synchronized in Windows Audio Policy so external apps
+        // never fail with AUDCLNT_E_UNSUPPORTED_FORMAT (0x88890008).
+        let vmic_health = crate::audio::virtual_mic_health::ensure_virtual_mic_shared_mode_ready();
+        for detail in &vmic_health.details {
+            tracing::info!("Virtual mic health check: {}", detail);
+        }
+
         let mic_device = device_manager.get_input_device(selected_mic_name)?;
         let mic_name = mic_device.name().unwrap_or_else(|_| "Default Microphone".to_string());
         tracing::info!("Selected input microphone: {}", mic_name);
