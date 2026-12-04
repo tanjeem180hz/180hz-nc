@@ -161,6 +161,11 @@ impl AudioPipeline {
         &self.blended_buffer
     }
 
+    /// Overrides the clock-drift compensator (e.g. low-latency 10 ms target for live streaming).
+    pub fn set_drift_compensator(&mut self, drift: DriftCompensator) {
+        self.drift_compensator = drift;
+    }
+
     /// Sets operating mode: None (Bypass), Light (RNNoise), Standard (DeepFilterNet), MaxQuality, or VoiceIsolation.
     /// Lazy-loads the active engine and immediately frees memory of inactive engines.
     pub fn set_mode(&mut self, mode: EngineMode) {

@@ -404,15 +404,13 @@ impl AudioStreamController {
             }
         }.map_err(|e| format!("Failed to build mic capture stream: {}", e))?;
 
-        capture_stream.play().map_err(|e| format!("Failed to start capture stream: {}", e))?;
-
         // 2. Virtual Cable Output Render Stream Callback (Universal F32 and I16 support)
         let is_running_render = Arc::clone(&running);
         let render_stream = if let Some(ref dev) = cable_device {
             let out_cfg = dev.default_output_config()
                 .map_err(|e| format!("Failed to get output config: {}", e))?;
 
-            const PRE_ROLL_SAMPLES: usize = 1440; // 30 ms pre-roll matched to DriftCompensator default_48k()
+            const PRE_ROLL_SAMPLES: usize = 480; // 10 ms low-latency pre-roll matched to DriftCompensator::low_latency_48k()
             const MAX_RENDER_SCRATCH: usize = 4096;
 
             let stream = match out_cfg.sample_format() {
@@ -498,7 +496,6 @@ impl AudioStreamController {
                 }
             }.map_err(|e| format!("Failed to build render stream: {}", e))?;
 
-            stream.play().map_err(|e| format!("Failed to start render stream: {}", e))?;
             Some(stream)
         } else {
             None
@@ -623,7 +620,6 @@ impl AudioStreamController {
 
                 match stream_res {
                     Ok(st) => {
-                        let _ = st.play();
                         tracing::info!("AEC loopback reference capture initialized on: {}", metrics.get_aec_ref_device_name());
                         (Some(st), Some(ref_cons))
                     }
@@ -662,6 +658,7 @@ impl AudioStreamController {
         let worker_metrics = Arc::clone(&metrics);
         let worker_controls = controls.clone();
         let mut worker_pipeline = pipeline;
+        worker_pipeline.set_drift_compensator(crate::dsp::DriftCompensator::low_latency_48k());
         if let Err(e) = worker_pipeline.update_sample_rates(mic_sample_rate, cable_sample_rate) {
             tracing::warn!("Could not dynamically adapt pipeline resamplers (mic={}, cable={}): {}", mic_sample_rate, cable_sample_rate, e);
         }
@@ -783,6 +780,16 @@ impl AudioStreamController {
                         worker_metrics.aec_bypass_reason.store(5, Ordering::Relaxed); // Disabled
                     }
 
+                    // Prevent stale capture backlog (> 30 ms) from causing permanent latency
+                    let in_avail = in_cons.occupied_len();
+                    let max_in_backlog = in_chunk_samples * 3;
+                    if in_avail > max_in_backlog {
+                        let drop_cnt = in_avail - in_chunk_samples;
+                        for _ in 0..drop_cnt {
+                            let _ = in_cons.try_pop();
+                        }
+                    }
+
                     if in_cons.occupied_len() >= in_chunk_samples {
                         // Read exactly 1 frame (10 ms at mic_sample_rate)
                         for sample in in_chunk.iter_mut() {
@@ -864,6 +871,15 @@ impl AudioStreamController {
                 tracing::info!("Audio DSP thread cleanly terminated");
             })
             .map_err(|e| format!("Failed to spawn audio DSP thread: {}", e))?;
+
+        // Start all streams together after worker thread is spawned to avoid initial ring-buffer backlog
+        if let Some(ref st) = render_stream {
+            st.play().map_err(|e| format!("Failed to start render stream: {}", e))?;
+        }
+        capture_stream.play().map_err(|e| format!("Failed to start capture stream: {}", e))?;
+        if let Some(ref st) = ref_stream {
+            let _ = st.play();
+        }
 
         // 5. Optional Speaker Denoise Secondary Stream
         let speaker_controller = if let Some(spk_pipe) = speaker_pipeline {

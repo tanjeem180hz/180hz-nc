@@ -429,3 +429,136 @@ fn probe_virtual_mic_transfer_and_endpoint_volumes() {
     );
     ctrl.stop();
 }
+
+#[test]
+#[ignore]
+fn probe_virtual_mic_latency_ms() {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use quietmic_core::audio::device::DeviceManager;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let dm = DeviceManager::new();
+    let host = cpal::default_host();
+    let sink = dm.get_virtual_cable_input().expect("No 180Hz Mic Input");
+    let sink_cfg = sink.default_output_config().expect("No sink cfg");
+    let sink_ch = sink_cfg.channels() as usize;
+    let sink_sr = sink_cfg.sample_rate().0;
+
+    let cap = host
+        .input_devices()
+        .unwrap()
+        .find(|d| d.name().map(|n| n.contains("180Hz Mic") && !n.contains("Input")).unwrap_or(false))
+        .expect("No 180Hz Mic");
+    let cap_cfg = cap.default_input_config().expect("No cap cfg");
+    let cap_ch = cap_cfg.channels() as usize;
+    let cap_sr = cap_cfg.sample_rate().0;
+
+    let mic = dm
+        .get_input_device(Some("Microphone (USB Audio Device)"))
+        .expect("No USB mic");
+    let mic_cfg = mic.default_input_config().expect("No mic cfg");
+    let mic_ch = mic_cfg.channels() as usize;
+    let mic_sr = mic_cfg.sample_rate().0;
+
+    let t0 = Instant::now();
+    let pulse_sent = Arc::new(AtomicBool::new(false));
+    let pulse_sent_us = Arc::new(AtomicU64::new(0));
+    let pulse_recv_us = Arc::new(AtomicU64::new(0));
+    let out_frames = Arc::new(AtomicUsize::new(0));
+    let cap_frames = Arc::new(AtomicUsize::new(0));
+    let mic_frames = Arc::new(AtomicUsize::new(0));
+
+    let ps = Arc::clone(&pulse_sent);
+    let psu = Arc::clone(&pulse_sent_us);
+    let of = Arc::clone(&out_frames);
+    let out_stream = sink
+        .build_output_stream(
+            &sink_cfg.into(),
+            move |data: &mut [f32], _| {
+                let n = data.len() / sink_ch;
+                of.store(n, Ordering::Relaxed);
+                let elapsed_ms = t0.elapsed().as_millis();
+                if elapsed_ms >= 300 && !ps.swap(true, Ordering::SeqCst) {
+                    psu.store(t0.elapsed().as_micros() as u64, Ordering::SeqCst);
+                    for s in data.iter_mut() {
+                        *s = 0.5;
+                    }
+                } else {
+                    data.fill(0.0);
+                }
+            },
+            |e| println!("SINK ERR: {}", e),
+            None,
+        )
+        .unwrap();
+
+    let pru = Arc::clone(&pulse_recv_us);
+    let cf = Arc::clone(&cap_frames);
+    let cap_stream = cap
+        .build_input_stream(
+            &cap_cfg.into(),
+            move |data: &[f32], _| {
+                cf.store(data.len() / cap_ch, Ordering::Relaxed);
+                if pru.load(Ordering::Relaxed) == 0 {
+                    let peak = data.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                    if peak > 0.1 {
+                        let _ = pru.compare_exchange(
+                            0,
+                            t0.elapsed().as_micros() as u64,
+                            Ordering::SeqCst,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            },
+            |e| println!("CAP ERR: {}", e),
+            None,
+        )
+        .unwrap();
+
+    let mf = Arc::clone(&mic_frames);
+    let mic_stream = mic
+        .build_input_stream(
+            &mic_cfg.into(),
+            move |data: &[f32], _| {
+                mf.store(data.len() / mic_ch, Ordering::Relaxed);
+            },
+            |e| println!("MIC ERR: {}", e),
+            None,
+        )
+        .unwrap();
+
+    cap_stream.play().unwrap();
+    out_stream.play().unwrap();
+    mic_stream.play().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    drop(out_stream);
+    drop(cap_stream);
+    drop(mic_stream);
+
+    let sent = pulse_sent_us.load(Ordering::Relaxed);
+    let recv = pulse_recv_us.load(Ordering::Relaxed);
+    let cable_rtt_ms = if recv > sent {
+        (recv - sent) as f64 / 1000.0
+    } else {
+        -1.0
+    };
+    println!(
+        "Callback sizes: mic={} frames ({} Hz, {} ch), sink={} frames ({} Hz, {} ch), cap={} frames ({} Hz, {} ch)",
+        mic_frames.load(Ordering::Relaxed),
+        mic_sr,
+        mic_ch,
+        out_frames.load(Ordering::Relaxed),
+        sink_sr,
+        sink_ch,
+        cap_frames.load(Ordering::Relaxed),
+        cap_sr,
+        cap_ch
+    );
+    println!(
+        "VB-CABLE WASAPI Shared Round-Trip Latency (180Hz Mic Input -> 180Hz Mic): {:.2} ms (sent={} us, recv={} us)",
+        cable_rtt_ms, sent, recv
+    );
+}

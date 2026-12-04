@@ -335,6 +335,23 @@ fn configure_virtual_mic_devices(app_exe_path: &Path) -> Result<(), String> {
                 let _ = RegCloseKey(hkey);
             }
         }
+
+        // Set VB-CABLE internal max latency buffer to 1536 samples (32 ms) instead of 7168 (149 ms)
+        // for responsive real-time voice transfer.
+        let cable_sub = HSTRING::from("SOFTWARE\\VB-Audio\\Cable");
+        let mut h_cable = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            &cable_sub,
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut h_cable,
+        )
+        .is_ok()
+        {
+            any_changed |= reg_set_dword_if_changed(h_cable, "VBAudioCableWDM", 1536);
+            let _ = RegCloseKey(h_cable);
+        }
     }
 
     // 2. Poll up to 5s for PnP audio endpoint entries after fresh VB-CABLE install

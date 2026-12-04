@@ -33,6 +33,12 @@ impl DriftCompensator {
         Self::new(1440, 500)
     }
 
+    /// Low-latency configuration for real-time virtual mic streaming: 1-frame target cushion (10 ms)
+    /// and +/-5 ms tolerance (`[240, 720]`) so steady-state queue latency stays near ~10 ms.
+    pub fn low_latency_48k() -> Self {
+        Self::new(480, 240)
+    }
+
     /// Updates observed buffer fill count and returns the sample adjustment count (-1, 0, or +1).
     /// - `0`: No adjustment needed (clocks are aligned).
     /// - `-1`: Buffer is accumulating samples (input faster than output); drop 1 smoothed sample.
