@@ -403,17 +403,19 @@ fn probe_virtual_mic_transfer_and_endpoint_volumes() {
         .expect("Failed cap2 build_input_stream");
     cap2_stream.play().unwrap();
 
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::thread::sleep(std::time::Duration::from_millis(2000));
     drop(cap2_stream);
 
     let m = ctrl.metrics();
     let e2e_peak = f32::from_bits(cap2_peak_bits.load(Ordering::Relaxed));
     println!(
-        "Pipeline Metrics after 800ms: rx={}, proc={}, passthru={}, overruns={}, in_peak={:.1} dB, out_peak={:.1} dB, fallback={}, 180hz_mic_cb={}, 180hz_mic_peak={:.6}",
+        "Pipeline Metrics after 2000ms: rx={}, proc={}, passthru={}, overruns={}, underruns={}, frame_us={}, in_peak={:.1} dB, out_peak={:.1} dB, fallback={}, 180hz_mic_cb={}, 180hz_mic_peak={:.6}",
         m.frames_received.load(Ordering::Relaxed),
         m.frames_processed.load(Ordering::Relaxed),
         m.frames_passthrough.load(Ordering::Relaxed),
         m.overruns.load(Ordering::Relaxed),
+        m.underruns.load(Ordering::Relaxed),
+        m.frame_time_us.load(Ordering::Relaxed),
         f32::from_bits(m.input_peak_db.load(Ordering::Relaxed)),
         f32::from_bits(m.output_peak_db.load(Ordering::Relaxed)),
         m.fallback_active.load(Ordering::Relaxed),

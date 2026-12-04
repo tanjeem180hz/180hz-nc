@@ -406,17 +406,19 @@ impl AudioStreamController {
 
         // 2. Virtual Cable Output Render Stream Callback (Universal F32 and I16 support)
         let is_running_render = Arc::clone(&running);
+        let metrics_render = Arc::clone(&metrics);
         let render_stream = if let Some(ref dev) = cable_device {
             let out_cfg = dev.default_output_config()
                 .map_err(|e| format!("Failed to get output config: {}", e))?;
 
-            const PRE_ROLL_SAMPLES: usize = 480; // 10 ms low-latency pre-roll matched to DriftCompensator::low_latency_48k()
+            const PRE_ROLL_SAMPLES: usize = 960; // 20 ms low-latency pre-roll matched to DriftCompensator::low_latency_48k()
             const MAX_RENDER_SCRATCH: usize = 4096;
 
             let stream = match out_cfg.sample_format() {
                 cpal::SampleFormat::I16 => {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
+                    let m_ren = Arc::clone(&metrics_render);
                     let mut primed = false;
                     let mut render_scratch = vec![0.0f32; MAX_RENDER_SCRATCH];
                     dev.build_output_stream(
@@ -433,6 +435,7 @@ impl AudioStreamController {
                                 PRE_ROLL_SAMPLES,
                                 &mut render_scratch[..frames_needed],
                             ) {
+                                m_ren.underruns.fetch_add(1, Ordering::Relaxed);
                                 data.fill(0);
                                 return;
                             }
@@ -458,6 +461,7 @@ impl AudioStreamController {
                 _ => {
                     let mut out_cons = out_cons;
                     let is_running = Arc::clone(&is_running_render);
+                    let m_ren = Arc::clone(&metrics_render);
                     let mut primed = false;
                     let mut render_scratch = vec![0.0f32; MAX_RENDER_SCRATCH];
                     dev.build_output_stream(
@@ -474,6 +478,7 @@ impl AudioStreamController {
                                 PRE_ROLL_SAMPLES,
                                 &mut render_scratch[..frames_needed],
                             ) {
+                                m_ren.underruns.fetch_add(1, Ordering::Relaxed);
                                 data.fill(0.0);
                                 return;
                             }
