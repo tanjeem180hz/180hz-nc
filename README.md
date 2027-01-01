@@ -7,20 +7,20 @@
 
 ## 💾 Direct Download & 1-Click Install
 
-[![Download 180hz nc Setup](https://img.shields.io/badge/Download-180hz%20nc%20v1.0.0%20Installer%20(Windows%20x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz-nc-setup.exe)
-[![Download Portable EXE](https://img.shields.io/badge/Portable-180hz--nc.exe-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz-nc.exe)
+[![Download 180hz nc Setup](https://img.shields.io/badge/Download-180hz%20nc%20v1.0.0%20Installer%20(Windows%20x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz_nc-setup.exe)
+[![Download Portable EXE](https://img.shields.io/badge/Portable-180hz--nc.exe-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz_nc.exe)
 
 ### 📥 Available Packages:
 | Package | File | Description | Download |
 | :--- | :--- | :--- | :---: |
-| **All-in-One Installer (Recommended)** | `180hz-nc-setup.exe` (10.1 MB) | **Turnkey setup:** Installs 180hz nc + bundled `WebView2Loader.dll` + bundled Virtual Audio Cable Driver (VB-CABLE) + Start Menu & Desktop shortcuts. Everything needed to run out-of-the-box is included. | [**Direct Download (Repo)**](https://github.com/tanjeem180hz/180hz-nc/raw/main/release/180hz-nc-setup.exe) · [GitHub Release](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz-nc-setup.exe) |
-| **Portable ZIP Archive** | `180hz-nc-portable.zip` (3.6 MB) | **Zero install:** Standalone portable archive containing `180hz-nc.exe` and `WebView2Loader.dll`. Extract anywhere and run immediately. | [**Direct Download (Repo)**](https://github.com/tanjeem180hz/180hz-nc/raw/main/release/180hz-nc-portable.zip) · [GitHub Release](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz-nc-portable.zip) |
+| **All-in-One Installer (Recommended)** | `180hz_nc-setup.exe` (10.1 MB) | **Turnkey setup:** Installs 180hz nc + bundled `WebView2Loader.dll` + bundled Virtual Audio Cable Driver (VB-CABLE) + Start Menu & Desktop shortcuts. Everything needed to run out-of-the-box is included. | [**Direct Download (Repo)**](https://github.com/tanjeem180hz/180hz-nc/raw/main/release/180hz_nc-setup.exe) · [GitHub Release](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz_nc-setup.exe) |
+| **Portable ZIP Archive** | `180hz_nc-portable.zip` (3.6 MB) | **Zero install:** Standalone portable archive containing `180hz_nc.exe` and `WebView2Loader.dll`. Extract anywhere and run immediately. | [**Direct Download (Repo)**](https://github.com/tanjeem180hz/180hz-nc/raw/main/release/180hz_nc-portable.zip) · [GitHub Release](https://github.com/tanjeem180hz/180hz-nc/releases/latest/download/180hz_nc-portable.zip) |
 | **Release Folder** | `release/` | Official binaries, companion DLLs, SHA256 checksums, and verification instructions. | [**Browse Release Folder**](release/) |
 
 ---
 
 ### 📦 What is Included in the All-in-One Installer?
-Everything required for 180hz nc to function perfectly is bundled into `180hz-nc-setup.exe`:
+Everything required for 180hz nc to function perfectly is bundled into `180hz_nc-setup.exe`:
 1. **180hz nc Core Engine & Tauri UI**: High-performance DSP noise canceler written in Rust with embedded HTML5/CSS/JS frontend.
 2. **Bundled Virtual Audio Cable Driver (VB-CABLE Pack)**: Automatically installs and registers the virtual audio driver so third-party software (Discord, Zoom, Google Meet, Microsoft Teams, OBS, Skype, Games) can immediately use `CABLE Output` as their microphone.
 3. **Automatic 48,000 Hz Clock Alignment**: Configures audio devices to the studio standard 48 kHz rate for bit-perfect streaming with zero resampling latency.
@@ -30,7 +30,7 @@ Everything required for 180hz nc to function perfectly is bundled into `180hz-nc
 ---
 
 ### ⚡ Quick Start (3 Steps):
-1. **Download & Run**: Download and double-click `180hz-nc-setup.exe`. Click **Yes** on the UAC prompt to install.
+1. **Download & Run**: Download and double-click `180hz_nc-setup.exe`. Click **Yes** on the UAC prompt to install.
 2. **Launch 180hz nc**: Open 180hz nc from your Desktop or Start Menu. Select your real microphone from the dropdown (or leave as Default).
 3. **Configure Your Meeting Apps**: Open Discord, Zoom, Meet, Teams, or OBS, and set your **Microphone / Audio Input Device** to **`CABLE Output (VB-Audio Virtual Cable)`**.
    > [!TIP]
@@ -196,7 +196,7 @@ All metrics below were measured using the offline test harness (`quietmic-bench`
 - [VB-CABLE Virtual Audio Device](https://vb-audio.com/Cable/) (Free standard virtual audio driver).
 
 ### 2. Guided Setup (30 Seconds)
-1. Download and run the **180hz nc** installer (`180hz-nc-setup.exe`).
+1. Download and run the **180hz nc** installer (`180hz_nc-setup.exe`).
 2. If VB-CABLE is not detected, 180hz nc will display a setup dialog with a one-click button to install VB-CABLE.
 3. Open 180hz nc Settings from the system tray icon.
 4. Set **Microphone Input** to your physical microphone (e.g. `Microphone (USB Audio Device)`).
@@ -255,9 +255,9 @@ cargo run --release -p quietmic-bench
 
 # Build production Windows application
 cargo build --release -p quietmic-app
-cp target/release/quietmic-app.exe "target/release/180hz nc.exe"
+cp target/release/quietmic-app.exe "target/release/180hz_nc.exe"
 
-# Build all-in-one standalone installer (180hz-nc-setup.exe)
+# Build all-in-one standalone installer (180hz_nc-setup.exe)
 cargo build --release -p quietmic-installer
 ```
 
