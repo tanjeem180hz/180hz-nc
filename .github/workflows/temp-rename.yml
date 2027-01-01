@@ -1,0 +1,24 @@
+name: Temp Rename
+on:
+  push:
+    branches: [chore/180hz-nc-file-names]
+    paths: [.github/workflows/temp-rename.yml]
+permissions:
+  contents: write
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: chore/180hz-nc-file-names
+      - name: Rename large release files
+        run: |
+          git config user.name "tanjeem180hz"
+          git config user.email "pbpb4709@gmail.com"
+          git mv -f release/180hz-nc-setup.exe release/180hz_nc-setup.exe
+          git mv -f release/180hz-nc-portable.zip release/180hz_nc-portable.zip
+          ls -la release
+          git add -A release
+          git commit -m "chore: use 180hz_nc file names everywhere"
+          git push origin chore/180hz-nc-file-names
